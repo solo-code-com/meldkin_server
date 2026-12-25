@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meldkin_protocol::jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND,
+    ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
 };
 use meldkin_protocol::mcp::{
     all_tools, required_scope, TOOL_FIND_FILES, TOOL_GET_SKILL_INSTRUCTIONS, TOOL_GIT_AUDIT,
@@ -189,6 +189,12 @@ impl ToolDispatcher {
         request: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
         let id = request.id?;
+        if request.jsonrpc != "2.0" {
+            return Some(JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be '2.0'"),
+            ));
+        }
 
         let response = match request.method.as_str() {
             "initialize" => JsonRpcResponse::ok(

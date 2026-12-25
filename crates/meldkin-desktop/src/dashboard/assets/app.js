@@ -60,7 +60,7 @@
   async function loadRoots() {
     const data = await api('/api/roots');
     const tbody = document.getElementById('roots-tbody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     (data.roots || []).forEach((r) => {
       const tr = document.createElement('tr');
       const tdId = document.createElement('td');
@@ -89,7 +89,7 @@
   async function loadSkills() {
     const data = await api('/api/skills');
     const tbody = document.getElementById('skills-tbody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     (data.skills || []).forEach((s) => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
@@ -125,7 +125,7 @@
   async function loadAudit() {
     const data = await api('/api/audit');
     const tbody = document.getElementById('audit-tbody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     (data.entries || []).forEach((e) => {
       const tr = document.createElement('tr');
       const ts = new Date(Number(e.ts_ms || 0)).toLocaleTimeString();
@@ -141,7 +141,7 @@
   async function loadInbox() {
     const data = await api('/api/inbox');
     const list = document.getElementById('inbox-list');
-    list.innerHTML = '';
+    list.replaceChildren();
     (data.files || []).forEach((name) => {
       const li = document.createElement('li');
       li.textContent = name;

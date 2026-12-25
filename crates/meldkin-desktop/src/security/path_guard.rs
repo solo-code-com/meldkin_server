@@ -165,16 +165,9 @@ pub fn is_sensitive_relative_path(rel_path: &Path) -> bool {
         return false;
     }
 
-    for (idx, comp) in components.iter().enumerate() {
-        if matches!(comp.as_str(), ".ssh" | ".gnupg" | ".aws") {
+    for comp in &components {
+        if comp == ".git" || matches!(comp.as_str(), ".ssh" | ".gnupg" | ".aws") {
             return true;
-        }
-        if comp == ".git" {
-            if let Some(next) = components.get(idx + 1) {
-                if matches!(next.as_str(), "config" | "credentials" | "hooks") {
-                    return true;
-                }
-            }
         }
     }
 

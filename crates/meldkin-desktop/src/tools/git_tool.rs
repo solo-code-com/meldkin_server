@@ -1,9 +1,11 @@
 //! Safe read-only `git_audit` tool with flag-injection protection.
 
 use std::path::Path;
+use std::process::Stdio;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::security::path_guard::{is_sensitive_relative_path, PathGuard};
@@ -11,6 +13,27 @@ use crate::tools::ToolError;
 
 const DEFAULT_LOG_LIMIT: u32 = 20;
 const MAX_LOG_LIMIT: u32 = 100;
+const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 16 * 1024;
+
+const SENSITIVE_DIFF_EXCLUDES: &[&str] = &[
+    ".",
+    ":(exclude).env",
+    ":(exclude).env.*",
+    ":(exclude)*.pem",
+    ":(exclude)*.key",
+    ":(exclude)id_rsa*",
+    ":(exclude)id_ed25519*",
+    ":(exclude)id_ecdsa*",
+    ":(exclude)id_dsa*",
+    ":(exclude)credentials.json",
+    ":(exclude)secrets.*",
+    ":(exclude)*.p12",
+    ":(exclude)*.pfx",
+    ":(exclude).npmrc",
+    ":(exclude).netrc",
+    ":(exclude).pypirc",
+];
 
 /// Whitelisted read-only git inspection modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -75,28 +98,31 @@ pub fn build_git_args(
         }
     }
 
-    if let Some(raw_target) = target {
-        let trimmed = raw_target.trim();
-        if !trimmed.is_empty() {
-            if trimmed.starts_with('-') || trimmed.contains('\0') {
-                return Err(ToolError::InvalidParams(
-                    "git target must not start with '-' or contain null bytes".to_owned(),
-                ));
-            }
-            if is_sensitive_relative_path(Path::new(trimmed)) {
-                return Err(ToolError::InvalidParams(format!(
-                    "git target '{trimmed}' refers to a sensitive path"
-                )));
-            }
-            args.push("--".to_owned());
-            args.push(trimmed.to_owned());
+    let trimmed_target = target.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(trimmed) = trimmed_target {
+        if trimmed.starts_with('-') || trimmed.contains('\0') {
+            return Err(ToolError::InvalidParams(
+                "git target must not start with '-' or contain null bytes".to_owned(),
+            ));
+        }
+        if is_sensitive_relative_path(Path::new(trimmed)) {
+            return Err(ToolError::InvalidParams(format!(
+                "git target '{trimmed}' refers to a sensitive path"
+            )));
+        }
+        args.push("--".to_owned());
+        args.push(trimmed.to_owned());
+    } else if matches!(mode, GitAuditMode::Diff | GitAuditMode::DiffStat) {
+        args.push("--".to_owned());
+        for pat in SENSITIVE_DIFF_EXCLUDES {
+            args.push((*pat).to_owned());
         }
     }
 
     Ok(args)
 }
 
-/// Executes `git_audit` in the resolved workspace root.
+/// Executes `git_audit` in the resolved workspace root with bounded stdout/stderr capture.
 pub async fn git_audit(
     guard: &PathGuard,
     root: &str,
@@ -108,15 +134,38 @@ pub async fn git_audit(
     let root_entry = guard.resolve_root(root, allowed_roots)?;
     let args = build_git_args(mode, limit, target)?;
 
-    let output = Command::new("git")
+    let mut child = Command::new("git")
         .args(&args)
         .current_dir(&root_entry.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await?;
+        .spawn()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| ToolError::CommandFailed("missing git stdout pipe".to_owned()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| ToolError::CommandFailed("missing git stderr pipe".to_owned()))?;
+
+    let mut stdout_limited = stdout_pipe.take(MAX_GIT_OUTPUT_BYTES as u64 + 1);
+    let mut stderr_limited = stderr_pipe.take(MAX_GIT_STDERR_BYTES as u64);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let (out_res, err_res, status_res) = tokio::join!(
+        stdout_limited.read_to_end(&mut stdout_buf),
+        stderr_limited.read_to_end(&mut stderr_buf),
+        child.wait(),
+    );
+    out_res?;
+    err_res?;
+    let status = status_res?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
         return Err(ToolError::CommandFailed(format!(
             "git {} failed: {}",
             mode.as_str(),
@@ -124,7 +173,14 @@ pub async fn git_audit(
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let truncated = stdout_buf.len() > MAX_GIT_OUTPUT_BYTES;
+    if truncated {
+        stdout_buf.truncate(MAX_GIT_OUTPUT_BYTES);
+    }
+    let mut stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
+    if truncated {
+        stdout.push_str("\n... [TRUNCATED: git output exceeded 256 KB limit]");
+    }
     Ok(json!({
         "root": root,
         "mode": mode.as_str(),
@@ -157,6 +213,7 @@ mod tests {
         let diff = build_git_args(GitAuditMode::Diff, None, None).expect("diff args");
         assert!(diff.contains(&"--no-ext-diff".to_owned()));
         assert!(diff.contains(&"--no-textconv".to_owned()));
+        assert!(diff.contains(&":(exclude).env".to_owned()));
 
         let diff_stat = build_git_args(GitAuditMode::DiffStat, None, None).expect("diff_stat args");
         assert!(diff_stat.contains(&"--stat".to_owned()));
