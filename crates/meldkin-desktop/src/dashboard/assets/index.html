@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="meldkin-token" content="__MELDKIN_DASHBOARD_TOKEN__">
+  <title>Meldkin Desktop</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="status-dot"></span>
+      <h1>Meldkin Desktop</h1>
+      <span class="badge" id="status-badge">offline</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="status">Status &amp; Kill Switch</button>
+      <button class="tab" data-tab="roots">Roots</button>
+      <button class="tab" data-tab="skills">Skills</button>
+      <button class="tab" data-tab="audit">Audit &amp; Inbox</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <section id="tab-status" class="panel active">
+      <div class="card">
+        <h2>Relay Connection &amp; Kill Switch</h2>
+        <div class="row">
+          <div>
+            <p class="muted">Disconnects the outbound WebSocket immediately and pauses reconnects.</p>
+          </div>
+          <button id="kill-switch-btn" class="btn danger">Enable Kill Switch</button>
+        </div>
+        <div class="endpoint-box">
+          <span>MCP Endpoint:</span>
+          <code id="endpoint-url">https://mcp.meldkin.com/mcp</code>
+          <button id="copy-endpoint-btn" class="btn secondary">Copy</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Device Configuration</h2>
+        <form id="config-form" class="form-grid">
+          <label>Device ID
+            <input id="cfg-device-id" type="text" readonly>
+          </label>
+          <label>Device Name
+            <input id="cfg-device-name" type="text" required>
+          </label>
+          <label>Relay WebSocket URL
+            <input id="cfg-relay-url" type="text" required>
+          </label>
+          <label>Device Token <span id="cfg-token-hint" class="muted"></span>
+            <input id="cfg-device-token" type="password" placeholder="Leave blank to keep existing token">
+          </label>
+          <div class="actions">
+            <button type="submit" class="btn primary">Save Configuration</button>
+            <button type="button" id="clear-token-btn" class="btn secondary">Clear Token</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="tab-roots" class="panel">
+      <div class="card">
+        <h2>Add Workspace Root</h2>
+        <form id="root-form" class="inline-form">
+          <input id="root-id" type="text" placeholder="Root ID (e.g. meldkin)" required>
+          <input id="root-path" type="text" placeholder="Absolute directory path" required>
+          <button type="submit" class="btn primary">Add Root</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Configured Roots</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Path</th><th>Action</th></tr></thead>
+          <tbody id="roots-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-skills" class="panel">
+      <div class="card">
+        <h2>Skill Catalog</h2>
+        <table>
+          <thead><tr><th>Name</th><th>Category</th><th>Tier</th><th>Refs</th><th>Enabled</th></tr></thead>
+          <tbody id="skills-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-audit" class="panel">
+      <div class="card">
+        <div class="row">
+          <h2>Recent Audit Log (Metadata Only)</h2>
+          <button id="refresh-audit-btn" class="btn secondary">Refresh</button>
+        </div>
+        <table>
+          <thead><tr><th>Time</th><th>Tool</th><th>Root</th><th>Status</th><th>Latency</th><th>Bytes</th></tr></thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <h2>Inbox Task Specs</h2>
+          <button id="refresh-inbox-btn" class="btn secondary">Refresh</button>
+        </div>
+        <div class="inbox-split">
+          <ul id="inbox-list" class="inbox-list"></ul>
+          <pre id="inbox-preview" class="inbox-preview">Select a markdown file to preview.</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
