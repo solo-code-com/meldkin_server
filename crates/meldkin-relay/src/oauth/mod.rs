@@ -1,0 +1,16 @@
+//! OAuth 2.1, RFC 9728 metadata, DCR, Consent, and PKCE S256 token issuance.
+
+pub mod dcr;
+pub mod metadata;
+
+use std::sync::Arc;
+
+use crate::config::RelayConfig;
+use crate::store::sqlite::SqliteStore;
+
+/// Shared state for OAuth HTTP handlers.
+#[derive(Clone)]
+pub struct OAuthState {
+    pub config: Arc<RelayConfig>,
+    pub store: SqliteStore,
+}
