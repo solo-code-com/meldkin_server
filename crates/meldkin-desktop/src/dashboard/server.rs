@@ -901,4 +901,45 @@ mod tests {
         );
         assert!(!inbox_dir.join("2000-b.md").exists());
     }
+
+    #[tokio::test]
+    async fn embedded_assets_are_offline_and_free_of_inner_html() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let index_req = Request::builder()
+            .uri("/")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        let index_resp = app.clone().oneshot(index_req).await.expect("resp");
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(index_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(html.contains(&state.token));
+        assert!(!html.contains("cdn.tailwindcss.com"));
+        assert!(!html.contains("fonts.googleapis.com"));
+
+        let js_req = Request::builder()
+            .uri("/assets/app.js")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        let js_resp = app.oneshot(js_req).await.expect("resp");
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        let js = String::from_utf8(
+            to_bytes(js_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!js.contains("innerHTML"));
+    }
 }
