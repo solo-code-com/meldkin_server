@@ -2,5 +2,6 @@
 
 pub mod config;
 pub mod paths;
+pub mod relay_client;
 pub mod security;
 pub mod tools;
