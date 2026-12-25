@@ -1,0 +1,314 @@
+//! OAuth 2.1 Token endpoint (`POST /oauth/token`) with PKCE S256 & JWT issuance.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::{Form, Json};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::oauth::OAuthState;
+use crate::store::sqlite::{now_unix_secs, RefreshTokenRecord};
+
+/// Access Token JWT lifetime (30 minutes).
+pub const ACCESS_TOKEN_TTL_SECS: i64 = 30 * 60;
+/// Refresh Token lifetime (30 days).
+pub const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// JWT claims embedded in Meldkin MCP access tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessTokenClaims {
+    pub iss: String,
+    pub sub: String,
+    pub dev: String,
+    pub scope: String,
+    pub roots: Vec<String>,
+    pub aud: String,
+    pub exp: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenRequest {
+    pub grant_type: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub code_verifier: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+}
+
+/// Verifies PKCE S256 (`BASE64URL(SHA256(code_verifier)) == code_challenge`) in constant time.
+pub fn verify_pkce_s256(code_verifier: &str, expected_challenge: &str) -> bool {
+    if code_verifier.is_empty() || expected_challenge.is_empty() {
+        return false;
+    }
+    let digest = Sha256::digest(code_verifier.as_bytes());
+    let computed = URL_SAFE_NO_PAD.encode(digest);
+    computed.len() == expected_challenge.len()
+        && bool::from(computed.as_bytes().ct_eq(expected_challenge.as_bytes()))
+}
+
+/// Signs an HS256 JWT access token with `iss`, `sub`, `dev`, `scope`, `roots`, `aud`, `exp`.
+pub fn sign_access_token(
+    secret: &str,
+    base_url: &str,
+    user_id: &str,
+    device_id: &str,
+    scope: &str,
+    roots: Vec<String>,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    let base = base_url.trim_end_matches('/');
+    let exp = (now_unix_secs() + ACCESS_TOKEN_TTL_SECS) as usize;
+    let claims = AccessTokenClaims {
+        iss: base.to_owned(),
+        sub: user_id.to_owned(),
+        dev: device_id.to_owned(),
+        scope: scope.to_owned(),
+        roots,
+        aud: format!("{base}/mcp"),
+        exp,
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+}
+
+/// Verifies an HS256 JWT access token against `iss` and `aud = "{base_url}/mcp"`.
+pub fn verify_access_token(
+    secret: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<AccessTokenClaims, jsonwebtoken::errors::Error> {
+    let base = base_url.trim_end_matches('/');
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_issuer(&[base]);
+    validation.set_audience(&[format!("{base}/mcp")]);
+    validation.leeway = 5;
+
+    let data = decode::<AccessTokenClaims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )?;
+    Ok(data.claims)
+}
+
+/// `POST /oauth/token` handler supporting `authorization_code` and `refresh_token`.
+pub async fn post_token(
+    State(state): State<OAuthState>,
+    Form(req): Form<TokenRequest>,
+) -> Result<Json<TokenResponse>, (StatusCode, Json<Value>)> {
+    match req.grant_type.as_str() {
+        "authorization_code" => handle_authorization_code(&state, req),
+        "refresh_token" => handle_refresh_token(&state, req),
+        _ => Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "supported grant_types: authorization_code, refresh_token",
+        )),
+    }
+}
+
+fn handle_authorization_code(
+    state: &OAuthState,
+    req: TokenRequest,
+) -> Result<Json<TokenResponse>, (StatusCode, Json<Value>)> {
+    let code = req.code.as_deref().unwrap_or_default();
+    let client_id = req.client_id.as_deref().unwrap_or_default();
+    let redirect_uri = req.redirect_uri.as_deref().unwrap_or_default();
+    let code_verifier = req.code_verifier.as_deref().unwrap_or_default();
+
+    if code.is_empty()
+        || client_id.is_empty()
+        || redirect_uri.is_empty()
+        || code_verifier.is_empty()
+    {
+        return Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "code, client_id, redirect_uri, and code_verifier are required",
+        ));
+    }
+
+    let consumed = state
+        .store
+        .consume_auth_code(code, client_id, redirect_uri)
+        .map_err(|_| {
+            oauth_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid, expired, or already used authorization code",
+            )
+        })?;
+
+    if !verify_pkce_s256(code_verifier, &consumed.code_challenge) {
+        return Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "PKCE verification failed",
+        ));
+    }
+
+    let refresh_token = generate_random_token();
+    state
+        .store
+        .create_refresh_token(
+            &refresh_token,
+            &RefreshTokenRecord {
+                client_id: consumed.client_id,
+                user_id: consumed.user_id.clone(),
+                device_id: consumed.device_id.clone(),
+                scope: consumed.scope.clone(),
+                allowed_roots: consumed.allowed_roots.clone(),
+            },
+            REFRESH_TOKEN_TTL_SECS,
+        )
+        .map_err(|_| {
+            oauth_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to persist refresh token",
+            )
+        })?;
+
+    let access_token = sign_access_token(
+        &state.config.jwt_secret,
+        &state.config.public_base_url,
+        &consumed.user_id,
+        &consumed.device_id,
+        &consumed.scope,
+        consumed.allowed_roots,
+    )
+    .map_err(|_| {
+        oauth_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "failed to sign access token",
+        )
+    })?;
+
+    Ok(Json(TokenResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: ACCESS_TOKEN_TTL_SECS,
+        refresh_token,
+        scope: consumed.scope,
+    }))
+}
+
+fn handle_refresh_token(
+    state: &OAuthState,
+    req: TokenRequest,
+) -> Result<Json<TokenResponse>, (StatusCode, Json<Value>)> {
+    let old_refresh = req.refresh_token.as_deref().unwrap_or_default();
+    let client_id = req.client_id.as_deref().unwrap_or_default();
+    if old_refresh.is_empty() || client_id.is_empty() {
+        return Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "refresh_token and client_id are required",
+        ));
+    }
+
+    let new_refresh = generate_random_token();
+    let rotated = state
+        .store
+        .rotate_refresh_token(old_refresh, &new_refresh, client_id, REFRESH_TOKEN_TTL_SECS)
+        .map_err(|_| {
+            oauth_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid, expired, or revoked refresh token",
+            )
+        })?;
+
+    let access_token = sign_access_token(
+        &state.config.jwt_secret,
+        &state.config.public_base_url,
+        &rotated.user_id,
+        &rotated.device_id,
+        &rotated.scope,
+        rotated.allowed_roots,
+    )
+    .map_err(|_| {
+        oauth_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "failed to sign access token",
+        )
+    })?;
+
+    Ok(Json(TokenResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: ACCESS_TOKEN_TTL_SECS,
+        refresh_token: new_refresh,
+        scope: rotated.scope,
+    }))
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn oauth_err(status: StatusCode, error: &str, description: &str) -> (StatusCode, Json<Value>) {
+    (
+        status,
+        Json(json!({ "error": error, "error_description": description })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_s256_and_jwt_round_trip() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let digest = Sha256::digest(verifier.as_bytes());
+        let challenge = URL_SAFE_NO_PAD.encode(digest);
+
+        assert!(verify_pkce_s256(verifier, &challenge));
+        assert!(!verify_pkce_s256("wrong-verifier", &challenge));
+
+        let jwt = sign_access_token(
+            "super-secret-jwt-key",
+            "https://mcp.meldkin.com",
+            "user-1",
+            "dev-1",
+            "mcp:read",
+            vec!["repo-a".to_owned()],
+        )
+        .expect("sign");
+
+        let claims = verify_access_token("super-secret-jwt-key", "https://mcp.meldkin.com", &jwt)
+            .expect("verify");
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(claims.dev, "dev-1");
+        assert_eq!(claims.roots, vec!["repo-a"]);
+        assert_eq!(claims.aud, "https://mcp.meldkin.com/mcp");
+    }
+}

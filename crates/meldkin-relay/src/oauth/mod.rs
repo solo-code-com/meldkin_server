@@ -1,7 +1,9 @@
 //! OAuth 2.1, RFC 9728 metadata, DCR, Consent, and PKCE S256 token issuance.
 
+pub mod authorize;
 pub mod dcr;
 pub mod metadata;
+pub mod token;
 
 use std::sync::Arc;
 
