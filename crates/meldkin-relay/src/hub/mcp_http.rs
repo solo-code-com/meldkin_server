@@ -55,6 +55,16 @@ pub async fn mcp_http_handler(
     };
 
     let rpc_id = extract_jsonrpc_id(&payload);
+    if payload.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be '2.0'"),
+            )),
+        )
+            .into_response();
+    }
     let is_notification = payload.get("id").is_none();
 
     let Some(conn) = state.hub.get_connection(&claims.sub, &claims.dev) else {
@@ -67,7 +77,7 @@ pub async fn mcp_http_handler(
 
     let relay_req_id = Uuid::new_v4();
     let (reply_tx, reply_rx) = oneshot::channel();
-    state.hub.insert_pending(
+    if let Err(msg) = state.hub.try_insert_pending(
         relay_req_id,
         PendingCall {
             user_id: claims.sub.clone(),
@@ -75,7 +85,16 @@ pub async fn mcp_http_handler(
             conn_id: conn.conn_id,
             reply_tx,
         },
-    );
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(ERR_INTERNAL_ERROR, msg),
+            )),
+        )
+            .into_response();
+    }
 
     let allowed_roots = if claims.roots.is_empty() {
         None
@@ -91,13 +110,27 @@ pub async fn mcp_http_handler(
         payload,
     };
 
-    if conn.ws_tx.send(ws_req).await.is_err() {
-        state.hub.remove_pending(relay_req_id);
-        return Json(JsonRpcResponse::err(
-            rpc_id,
-            JsonRpcError::device_offline("failed to deliver request to device"),
-        ))
-        .into_response();
+    match conn.ws_tx.try_send(ws_req) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            state.hub.remove_pending(relay_req_id);
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(JsonRpcResponse::err(
+                    rpc_id,
+                    JsonRpcError::new(ERR_INTERNAL_ERROR, "device WebSocket queue is full"),
+                )),
+            )
+                .into_response();
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            state.hub.remove_pending(relay_req_id);
+            return Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::device_offline("failed to deliver request to device"),
+            ))
+            .into_response();
+        }
     }
 
     let waited =

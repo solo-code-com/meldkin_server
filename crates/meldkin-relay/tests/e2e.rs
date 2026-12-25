@@ -155,10 +155,12 @@ async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
         .expect("client_id")
         .to_owned();
 
-    // 4. OAuth Authorize with PKCE S256.
+    // 4. OAuth Authorize with PKCE S256 (GET consent -> CSRF binding -> POST).
     let code_verifier = "e2e-pkce-verifier-string-with-sufficient-entropy-12345";
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
-    let auth_resp = http_no_redirect
+
+    // Missing CSRF cookie must be rejected with 403 Forbidden.
+    let no_csrf_resp = http_no_redirect
         .post(format!("{base_url}/oauth/authorize"))
         .form(&[
             ("client_id", client_id.as_str()),
@@ -167,6 +169,57 @@ async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
             ("state", "xyz-state"),
             ("code_challenge", code_challenge.as_str()),
             ("code_challenge_method", "S256"),
+            ("email", "e2e@meldkin.dev"),
+            ("password", "pass-e2e-12345"),
+            ("device_id", device_id.as_str()),
+        ])
+        .send()
+        .await
+        .expect("no csrf");
+    assert_eq!(no_csrf_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let get_auth = http_no_redirect
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", "xyz-state"),
+            ("code_challenge", code_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .expect("get authorize");
+    assert_eq!(get_auth.status(), reqwest::StatusCode::OK);
+    let csrf_cookie = get_auth
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie")
+        .to_str()
+        .expect("str")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    let html_body = get_auth.text().await.expect("html");
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = html_body.find(marker).expect("csrf hidden input") + marker.len();
+    let end = start + html_body[start..].find('"').expect("closing quote");
+    let csrf_token = html_body[start..end].to_owned();
+
+    let auth_resp = http_no_redirect
+        .post(format!("{base_url}/oauth/authorize"))
+        .header("cookie", csrf_cookie)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", "xyz-state"),
+            ("code_challenge", code_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("csrf_token", csrf_token.as_str()),
             ("email", "e2e@meldkin.dev"),
             ("password", "pass-e2e-12345"),
             ("device_id", device_id.as_str()),

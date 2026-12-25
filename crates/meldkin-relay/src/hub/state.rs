@@ -14,6 +14,11 @@ use uuid::Uuid;
 pub type ConnectionKey = (String, String);
 pub type PendingResult = Result<Value, (i32, String)>;
 
+/// Maximum concurrent in-flight MCP requests per device connection.
+pub const MAX_PENDING_PER_CONN: usize = 64;
+/// Maximum concurrent in-flight MCP requests across the relay hub.
+pub const MAX_PENDING_GLOBAL: usize = 4096;
+
 /// Live WebSocket connection entry in RAM.
 pub struct ClientConn {
     pub conn_id: Uuid,
@@ -117,10 +122,22 @@ impl RoutingHub {
             .cloned()
     }
 
-    /// Records a pending MCP call awaiting response.
-    pub fn insert_pending(&self, relay_req_id: Uuid, call: PendingCall) {
+    /// Records a pending MCP call if global and per-connection limits allow.
+    pub fn try_insert_pending(
+        &self,
+        relay_req_id: Uuid,
+        call: PendingCall,
+    ) -> Result<(), &'static str> {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_PENDING_GLOBAL {
+            return Err("relay pending request capacity exceeded");
+        }
+        let per_conn = guard.values().filter(|c| c.conn_id == call.conn_id).count();
+        if per_conn >= MAX_PENDING_PER_CONN {
+            return Err("device concurrent request limit exceeded");
+        }
         guard.insert(relay_req_id, call);
+        Ok(())
     }
 
     /// Removes a pending call (e.g. on HTTP timeout).
@@ -238,7 +255,7 @@ mod tests {
 
         let req_id = Uuid::new_v4();
         let (tx, mut rx) = oneshot::channel();
-        hub.insert_pending(
+        hub.try_insert_pending(
             req_id,
             PendingCall {
                 user_id: "user-a".to_owned(),
@@ -246,7 +263,8 @@ mod tests {
                 conn_id: conn_a,
                 reply_tx: tx,
             },
-        );
+        )
+        .expect("insert");
 
         // User B cannot hijack User A's relay_req_id.
         assert!(!hub.resolve_pending_if_matches(

@@ -1,20 +1,26 @@
 //! OAuth 2.1 Authorization & Consent endpoint (`GET/POST /oauth/authorize`).
 
 use axum::extract::{Query, State};
-use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, X_FRAME_OPTIONS};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::oauth::OAuthState;
-use crate::store::sqlite::{AuthCodeInput, DeviceRecord};
+use crate::store::sqlite::{now_unix_secs, AuthCodeInput, DeviceRecord};
 
 const AUTH_CODE_TTL_SECS: i64 = 60;
+const CSRF_TTL_SECS: i64 = 600;
+const CSRF_COOKIE_NAME: &str = "meldkin_auth_csrf";
 
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
@@ -39,6 +45,8 @@ pub struct AuthorizeForm {
     pub state: String,
     pub code_challenge: String,
     pub code_challenge_method: String,
+    #[serde(default)]
+    pub csrf_token: String,
     pub email: String,
     pub password: String,
     #[serde(default)]
@@ -77,6 +85,13 @@ pub async fn get_authorize(
 
     let scope = normalize_scopes(q.scope.as_deref().unwrap_or("mcp:read"));
     let state_param = q.state.unwrap_or_default();
+    let (csrf_token, cookie_header) = issue_csrf_pair(
+        &state.config.jwt_secret,
+        &state.config.public_base_url,
+        &client.client_id,
+        &q.redirect_uri,
+        &q.code_challenge,
+    );
     let html = render_consent_html(
         &client.client_id,
         &client.client_name,
@@ -84,22 +99,38 @@ pub async fn get_authorize(
         &scope,
         &state_param,
         &q.code_challenge,
+        &csrf_token,
         &[],
         None,
     );
-    html_response(StatusCode::OK, html)
+    html_response_with_cookie(StatusCode::OK, html, Some(&cookie_header))
 }
 
-/// `POST /oauth/authorize`: authenticates user via `spawn_blocking` Argon2,
-/// validates device ownership, issues a 60s single-use code, and redirects.
+/// `POST /oauth/authorize`: validates signed CSRF binding from GET, authenticates user via
+/// `spawn_blocking` Argon2, validates device ownership, issues a 60s single-use code, and redirects.
 pub async fn post_authorize(
     State(state): State<OAuthState>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
     if form.code_challenge_method != "S256" || form.code_challenge.trim().is_empty() {
         return plain_error(
             StatusCode::BAD_REQUEST,
             "code_challenge_method=S256 is required",
+        );
+    }
+
+    if !verify_csrf_binding(
+        &headers,
+        &state.config.jwt_secret,
+        &form.csrf_token,
+        &form.client_id,
+        &form.redirect_uri,
+        &form.code_challenge,
+    ) {
+        return plain_error(
+            StatusCode::FORBIDDEN,
+            "invalid or missing OAuth authorize CSRF token",
         );
     }
 
@@ -130,10 +161,11 @@ pub async fn post_authorize(
                 &normalize_scopes(&form.scope),
                 &form.state,
                 &form.code_challenge,
+                &form.csrf_token,
                 &[],
                 Some("Invalid email or password."),
             );
-            return html_response(StatusCode::UNAUTHORIZED, html);
+            return html_response_with_cookie(StatusCode::UNAUTHORIZED, html, None);
         }
         Err(_) => {
             return plain_error(
@@ -164,10 +196,11 @@ pub async fn post_authorize(
                 &normalize_scopes(&form.scope),
                 &form.state,
                 &form.code_challenge,
+                &form.csrf_token,
                 &devices,
                 Some("Select a target device to authorize."),
             );
-            return html_response(StatusCode::OK, html);
+            return html_response_with_cookie(StatusCode::OK, html, None);
         }
     } else {
         let candidate = form.device_id.trim();
@@ -260,6 +293,7 @@ fn render_consent_html(
     scope: &str,
     state: &str,
     code_challenge: &str,
+    csrf_token: &str,
     devices: &[DeviceRecord],
     error_msg: Option<&str>,
 ) -> String {
@@ -269,6 +303,7 @@ fn render_consent_html(
     let esc_scope = html_escape(scope);
     let esc_state = html_escape(state);
     let esc_challenge = html_escape(code_challenge);
+    let esc_csrf = html_escape(csrf_token);
 
     let err_html = error_msg
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
@@ -318,6 +353,7 @@ fn render_consent_html(
       <input type="hidden" name="state" value="{esc_state}">
       <input type="hidden" name="code_challenge" value="{esc_challenge}">
       <input type="hidden" name="code_challenge_method" value="S256">
+      <input type="hidden" name="csrf_token" value="{esc_csrf}">
       <label>Email<input type="email" name="email" required></label>
       <label>Password<input type="password" name="password" required></label>
       {device_field}
@@ -346,7 +382,11 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-fn html_response(status: StatusCode, html: String) -> Response {
+fn html_response_with_cookie(
+    status: StatusCode,
+    html: String,
+    set_cookie: Option<&str>,
+) -> Response {
     let mut resp = (status, html).into_response();
     let headers = resp.headers_mut();
     headers.insert(
@@ -358,7 +398,123 @@ fn html_response(status: StatusCode, html: String) -> Response {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("frame-ancestors 'none'"),
     );
+    if let Some(cookie) = set_cookie {
+        if let Ok(val) = HeaderValue::from_str(cookie) {
+            headers.insert(SET_COOKIE, val);
+        }
+    }
     resp
+}
+
+fn issue_csrf_pair(
+    secret: &str,
+    public_base_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+) -> (String, String) {
+    let csrf_token = generate_random_token();
+    let exp = now_unix_secs() + CSRF_TTL_SECS;
+    let sig = sign_csrf_payload(
+        secret,
+        &csrf_token,
+        exp,
+        client_id,
+        redirect_uri,
+        code_challenge,
+    );
+    let secure_attr = if public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{CSRF_COOKIE_NAME}={csrf_token}.{exp}.{sig}; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age={CSRF_TTL_SECS}{secure_attr}"
+    );
+    (csrf_token, cookie)
+}
+
+fn verify_csrf_binding(
+    headers: &HeaderMap,
+    secret: &str,
+    form_csrf: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+) -> bool {
+    if form_csrf.trim().is_empty() {
+        return false;
+    }
+    let Some(raw_cookie) = extract_cookie(headers, CSRF_COOKIE_NAME) else {
+        return false;
+    };
+    let mut parts = raw_cookie.splitn(3, '.');
+    let (Some(cookie_csrf), Some(exp_str), Some(sig)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(exp) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    if exp <= now_unix_secs() {
+        return false;
+    }
+    if cookie_csrf.len() != form_csrf.len()
+        || !bool::from(cookie_csrf.as_bytes().ct_eq(form_csrf.as_bytes()))
+    {
+        return false;
+    }
+    let expected_sig = sign_csrf_payload(
+        secret,
+        cookie_csrf,
+        exp,
+        client_id,
+        redirect_uri,
+        code_challenge,
+    );
+    sig.len() == expected_sig.len() && bool::from(sig.as_bytes().ct_eq(expected_sig.as_bytes()))
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(s) = val.to_str() else { continue };
+        for pair in s.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sign_csrf_payload(
+    secret: &str,
+    csrf_token: &str,
+    exp: i64,
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+) -> String {
+    let msg = format!("{csrf_token}|{exp}|{client_id}|{redirect_uri}|{code_challenge}");
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    let key_hash = Sha256::digest(secret.as_bytes());
+    for (i, b) in key_hash.iter().enumerate() {
+        ipad[i] ^= b;
+        opad[i] ^= b;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    URL_SAFE_NO_PAD.encode(outer.finalize())
 }
 
 fn plain_error(status: StatusCode, msg: &str) -> Response {
