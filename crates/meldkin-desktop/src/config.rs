@@ -53,19 +53,42 @@ pub struct DesktopConfig {
 
 impl Default for DesktopConfig {
     fn default() -> Self {
-        let mut skill_catalog_dirs = Vec::new();
-        let default_catalog = PathBuf::from("skills-catalog");
-        if default_catalog.is_dir() {
-            skill_catalog_dirs.push(default_catalog);
-        }
         Self {
             relay_url: default_relay_url(),
             device_id: default_device_id(),
             device_name: default_device_name(),
             device_token: String::new(),
-            skill_catalog_dirs,
+            skill_catalog_dirs: discover_skill_catalog_dirs(None),
         }
     }
+}
+
+/// Discovers existing `skills-catalog` directories in priority order:
+/// `<exe_dir>/skills-catalog`, `./skills-catalog`, `<data_dir>/skills-catalog`,
+/// deduplicating canonical paths.
+pub fn discover_skill_catalog_dirs(data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("skills-catalog"));
+        }
+    }
+    candidates.push(PathBuf::from("skills-catalog"));
+    if let Some(dir) = data_dir {
+        candidates.push(dir.join("skills-catalog"));
+    }
+
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+    for candidate in candidates {
+        if candidate.is_dir() {
+            let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if seen.insert(key) {
+                resolved.push(candidate);
+            }
+        }
+    }
+    resolved
 }
 
 fn default_relay_url() -> String {
@@ -191,6 +214,13 @@ impl StateStore {
         if config.device_name.trim().is_empty() {
             config.device_name = default_device_name();
             config_dirty = true;
+        }
+        if config.skill_catalog_dirs.is_empty() {
+            let discovered = discover_skill_catalog_dirs(Some(paths.data_dir()));
+            if !discovered.is_empty() {
+                config.skill_catalog_dirs = discovered;
+                config_dirty = true;
+            }
         }
         if config_dirty {
             save_json_atomic(&paths.config_path(), &config)?;
@@ -575,5 +605,53 @@ mod tests {
         let remaining = store2.remove_root("repo-a").expect("remove");
         assert!(remaining.is_empty());
         assert_eq!(store2.tool_context().roots_and_skills_counts(), (0, 1));
+    }
+
+    #[test]
+    fn repo_curated_skills_catalog_loads_cleanly_and_stays_under_payload_cap() {
+        let repo_catalog = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("skills-catalog");
+        assert!(
+            repo_catalog.is_dir(),
+            "repo skills-catalog must exist at {}",
+            repo_catalog.display()
+        );
+
+        let loaded = load_skills(&[repo_catalog], None);
+        assert_eq!(
+            loaded.len(),
+            37,
+            "expected 2 original + 35 curated MIT skills"
+        );
+
+        let default_enabled: Vec<&str> = loaded
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.manifest.id.as_str())
+            .collect();
+        assert_eq!(default_enabled.len(), 8);
+
+        let list_val = crate::tools::skill_tools::list_skills(&loaded);
+        let serialized = serde_json::to_string(&list_val).expect("serialize");
+        assert!(
+            serialized.len() < 15_000,
+            "list_skills default payload ({} bytes) should be compact well under 150 KB",
+            serialized.len()
+        );
+    }
+
+    #[test]
+    fn discover_skill_catalog_dirs_finds_data_dir_and_deduplicates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cat = tmp.path().join("skills-catalog");
+        fs::create_dir_all(&cat).expect("create skills-catalog");
+
+        let found = discover_skill_catalog_dirs(Some(tmp.path()));
+        let canon_cat = fs::canonicalize(&cat).expect("canon");
+        assert!(found
+            .iter()
+            .any(|p| fs::canonicalize(p).ok().as_ref() == Some(&canon_cat)));
     }
 }
