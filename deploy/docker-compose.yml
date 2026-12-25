@@ -13,3 +13,8 @@ services:
       - /opt/meldkin/data:/data
     mem_limit: 2g
     cpus: "1.5"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

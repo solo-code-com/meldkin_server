@@ -28,6 +28,7 @@ const CSRF_COOKIE_NAME: &str = "meldkin_acct_csrf";
 const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 const CSRF_TTL_SECS: i64 = 60 * 60;
 const AUTH_RATE_LIMIT_PER_MIN: u32 = 10;
+const AUTH_IP_RATE_LIMIT_PER_MIN: u32 = 20;
 const MIN_PASSWORD_LEN: usize = 10;
 
 /// Shared state for Beta onboarding and Account Portal handlers.
@@ -95,11 +96,7 @@ pub async fn post_beta_register(
         return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
     }
 
-    let rate_key = auth_rate_key(&headers, &form.email);
-    if let Err(retry_after) = state
-        .auth_limiter
-        .check_and_record(&rate_key, AUTH_RATE_LIMIT_PER_MIN)
-    {
+    if let Err(retry_after) = check_auth_rate_limits(&state.auth_limiter, &headers, &form.email) {
         return too_many_requests_html(retry_after);
     }
 
@@ -156,11 +153,7 @@ pub async fn post_login(
         return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
     }
 
-    let rate_key = auth_rate_key(&headers, &form.email);
-    if let Err(retry_after) = state
-        .auth_limiter
-        .check_and_record(&rate_key, AUTH_RATE_LIMIT_PER_MIN)
-    {
+    if let Err(retry_after) = check_auth_rate_limits(&state.auth_limiter, &headers, &form.email) {
         return too_many_requests_html(retry_after);
     }
 
@@ -324,8 +317,20 @@ fn render_account_page(
     html_response(StatusCode::OK, html, cookies)
 }
 
-fn auth_rate_key(headers: &HeaderMap, email: &str) -> String {
-    let ip = headers
+fn check_auth_rate_limits(
+    limiter: &RateLimiter,
+    headers: &HeaderMap,
+    email: &str,
+) -> Result<(), u64> {
+    let ip = extract_client_ip(headers);
+    limiter.check_and_record(&format!("ip:{ip}"), AUTH_IP_RATE_LIMIT_PER_MIN)?;
+    let norm_email = email.trim().to_ascii_lowercase();
+    limiter.check_and_record(&format!("{ip}|{norm_email}"), AUTH_RATE_LIMIT_PER_MIN)?;
+    Ok(())
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> &str {
+    headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -338,10 +343,7 @@ fn auth_rate_key(headers: &HeaderMap, email: &str) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("unknown");
-
-    let norm_email = email.trim().to_ascii_lowercase();
-    format!("{ip}|{norm_email}")
+        .unwrap_or("unknown")
 }
 
 fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
@@ -883,5 +885,18 @@ mod tests {
             .await
             .expect("ws must close promptly on revoke");
         assert!(next_frame.is_some() || next_frame.is_none());
+    }
+
+    #[test]
+    fn per_ip_auth_rate_limit_blocks_email_rotation() {
+        let limiter = RateLimiter::new();
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.10"));
+
+        for i in 0..AUTH_IP_RATE_LIMIT_PER_MIN {
+            assert!(check_auth_rate_limits(&limiter, &headers, &format!("u{i}@ex.com")).is_ok());
+        }
+        // 21st request from the same IP with a fresh email must still be blocked.
+        assert!(check_auth_rate_limits(&limiter, &headers, "fresh@ex.com").is_err());
     }
 }
