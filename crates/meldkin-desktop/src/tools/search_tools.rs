@@ -24,6 +24,101 @@ fn should_skip_dir_name(name: &str) -> bool {
     )
 }
 
+/// Reads `[boundaries].dirs` from `.harness.lock` at `root_path` (unless `harness.mode == "root"`).
+fn load_harness_ignored_prefixes(root_path: &Path) -> Vec<String> {
+    let lock_path = root_path.join(".harness.lock");
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return Vec::new();
+    };
+
+    let mut section = String::new();
+    let mut mode = String::new();
+    let mut collecting_dirs = false;
+    let mut dirs_buf = String::new();
+
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            collecting_dirs = false;
+            continue;
+        }
+        if collecting_dirs {
+            dirs_buf.push(' ');
+            dirs_buf.push_str(line);
+            if line.contains(']') {
+                collecting_dirs = false;
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if section == "harness" && key == "mode" {
+                mode = val.trim_matches('"').trim().to_ascii_lowercase();
+            } else if section == "boundaries" && key == "dirs" {
+                dirs_buf.push_str(val);
+                if !val.contains(']') {
+                    collecting_dirs = true;
+                }
+            }
+        }
+    }
+
+    if mode == "root" || dirs_buf.is_empty() {
+        return Vec::new();
+    }
+
+    let mut prefixes = Vec::new();
+    let mut in_quote = false;
+    let mut current = String::new();
+    for ch in dirs_buf.chars() {
+        match ch {
+            '"' => {
+                if in_quote {
+                    let norm = current.trim().replace('\\', "/");
+                    let trimmed = norm.trim_matches('/');
+                    if !trimmed.is_empty()
+                        && trimmed != "."
+                        && !trimmed.split('/').any(|seg| seg == "..")
+                    {
+                        prefixes.push(trimmed.to_owned());
+                    }
+                    current.clear();
+                    in_quote = false;
+                } else {
+                    in_quote = true;
+                }
+            }
+            c if in_quote => current.push(c),
+            _ => {}
+        }
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+fn is_harness_ignored(root_path: &Path, entry_path: &Path, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let Ok(rel) = entry_path.strip_prefix(root_path) else {
+        return false;
+    };
+    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    let rel_trimmed = rel_posix.trim_matches('/');
+    if rel_trimmed.is_empty() {
+        return false;
+    }
+    prefixes
+        .iter()
+        .any(|prefix| rel_trimmed == prefix || rel_trimmed.starts_with(&format!("{prefix}/")))
+}
+
 fn normalize_rel(root_path: &Path, entry_path: &Path) -> Option<String> {
     let rel = entry_path.strip_prefix(root_path).ok()?;
     if is_sensitive_relative_path(rel) {
@@ -70,18 +165,23 @@ pub fn find_files(
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, HARD_MAX_RESULTS);
 
+    let ignored_prefixes = load_harness_ignored_prefixes(&root_entry.path);
+    let root_for_filter = root_entry.path.clone();
+
     let mut walker = WalkBuilder::new(&search_dir);
     walker
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 let name = entry.file_name().to_string_lossy();
-                return !should_skip_dir_name(&name);
+                if should_skip_dir_name(&name) {
+                    return false;
+                }
             }
-            true
+            !is_harness_ignored(&root_for_filter, entry.path(), &ignored_prefixes)
         });
 
     let mut matches = Vec::new();
@@ -157,18 +257,23 @@ pub fn search_code(
         .line_number(true)
         .build();
 
+    let ignored_prefixes = load_harness_ignored_prefixes(&root_entry.path);
+    let root_for_filter = root_entry.path.clone();
+
     let mut walker = WalkBuilder::new(&search_dir);
     walker
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 let name = entry.file_name().to_string_lossy();
-                return !should_skip_dir_name(&name);
+                if should_skip_dir_name(&name) {
+                    return false;
+                }
             }
-            true
+            !is_harness_ignored(&root_for_filter, entry.path(), &ignored_prefixes)
         });
 
     let mut matches = Vec::new();
@@ -409,5 +514,48 @@ mod tests {
         assert_eq!(syms[0]["kind"], "struct");
         assert_eq!(syms[1]["name"], "run_needle");
         assert_eq!(syms[1]["kind"], "function");
+    }
+
+    #[test]
+    fn find_files_and_search_code_ignore_harness_boundaries_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".kilo/skills")).expect("kilo");
+        fs::create_dir_all(dir.path().join("src")).expect("src");
+        fs::write(
+            dir.path().join(".harness.lock"),
+            "[harness]\nmode = \"project\"\n\n[boundaries]\ndirs = [\".kilo\", \".opencode\"]\n",
+        )
+        .expect("harness lock");
+        fs::write(
+            dir.path().join(".kilo/skills/rule.md"),
+            "needle inside harness",
+        )
+        .expect("kilo file");
+        fs::write(dir.path().join("src/main.rs"), "fn main() { /* needle */ }").expect("src file");
+
+        let guard = PathGuard::new(vec![crate::security::path_guard::RootEntry {
+            id: "ws".to_owned(),
+            path: dir.path().to_path_buf(),
+        }])
+        .expect("guard");
+        let cancel = AtomicBool::new(false);
+
+        let files = find_files(&guard, "ws", "*", None, None, None, &cancel).expect("find_files");
+        let file_matches: Vec<&str> = files["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(file_matches.contains(&"src/main.rs"));
+        assert!(!file_matches.iter().any(|p| p.starts_with(".kilo")));
+
+        let code = search_code(
+            &guard, "ws", "needle", None, false, false, None, None, &cancel,
+        )
+        .expect("search_code");
+        let code_matches = code["matches"].as_array().expect("matches");
+        assert_eq!(code_matches.len(), 1);
+        assert_eq!(code_matches[0]["path"], "src/main.rs");
     }
 }

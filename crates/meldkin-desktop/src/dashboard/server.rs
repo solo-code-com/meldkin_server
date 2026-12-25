@@ -94,7 +94,12 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/modules", get(get_modules))
         .route("/audit", get(get_audit))
         .route("/inbox", get(get_inbox))
-        .route("/inbox/{name}", get(get_inbox_item))
+        .route("/inbox/clear-done", post(post_clear_done_inbox))
+        .route(
+            "/inbox/{name}",
+            get(get_inbox_item).delete(delete_inbox_item),
+        )
+        .route("/inbox/{name}/status", post(post_inbox_status))
         .layer(middleware::from_fn_with_state(state.clone(), token_guard));
 
     Router::new()
@@ -429,12 +434,19 @@ async fn get_audit(State(state): State<DashboardState>) -> Json<Value> {
     Json(json!({ "entries": entries }))
 }
 
+#[derive(Debug, Deserialize)]
+struct InboxStatusRequest {
+    status: crate::tools::inbox_tool::InboxItemStatus,
+}
+
 async fn get_inbox(State(state): State<DashboardState>) -> Json<Value> {
-    let inbox_dir = state.store.paths().inbox_dir();
+    let paths = state.store.paths();
+    let inbox_dir = paths.inbox_dir();
     let Ok(entries) = fs::read_dir(&inbox_dir) else {
         return Json(json!({ "files": [] }));
     };
-    let mut files: Vec<String> = entries
+    let status_map = crate::tools::inbox_tool::load_inbox_state(paths);
+    let mut files: Vec<(String, crate::tools::inbox_tool::InboxItemStatus)> = entries
         .flatten()
         .filter_map(|entry| {
             let ft = entry.file_type().ok()?;
@@ -442,23 +454,27 @@ async fn get_inbox(State(state): State<DashboardState>) -> Json<Value> {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_valid_inbox_filename(&name) {
-                Some(name)
+            if crate::tools::inbox_tool::is_valid_inbox_filename(&name) {
+                let status = status_map.get(&name).copied().unwrap_or_default();
+                Some((name, status))
             } else {
                 None
             }
         })
         .collect();
-    files.sort();
-    files.reverse();
-    Json(json!({ "files": files }))
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let items: Vec<Value> = files
+        .into_iter()
+        .map(|(name, status)| json!({ "name": name, "status": status }))
+        .collect();
+    Json(json!({ "files": items }))
 }
 
-async fn get_inbox_item(
-    State(state): State<DashboardState>,
-    AxumPath(name): AxumPath<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !is_valid_inbox_filename(&name) {
+fn resolve_inbox_target(
+    state: &DashboardState,
+    name: &str,
+) -> Result<std::path::PathBuf, (StatusCode, Json<Value>)> {
+    if !crate::tools::inbox_tool::is_valid_inbox_filename(name) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid inbox filename" })),
@@ -472,7 +488,7 @@ async fn get_inbox_item(
             Json(json!({ "error": "inbox directory not found" })),
         )
     })?;
-    let target = canonical_dir.join(&name);
+    let target = canonical_dir.join(name);
     let canonical_target = fs::canonicalize(&target).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
@@ -485,23 +501,118 @@ async fn get_inbox_item(
             Json(json!({ "error": "path escapes inbox directory" })),
         ));
     }
+    Ok(canonical_target)
+}
 
+async fn get_inbox_item(
+    State(state): State<DashboardState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let canonical_target = resolve_inbox_target(&state, &name)?;
     let content = fs::read_to_string(&canonical_target).map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("failed to read inbox file: {err}") })),
         )
     })?;
-    Ok(Json(json!({ "name": name, "content": content })))
+    let status = crate::tools::inbox_tool::load_inbox_state(state.store.paths())
+        .get(&name)
+        .copied()
+        .unwrap_or_default();
+    Ok(Json(
+        json!({ "name": name, "status": status, "content": content }),
+    ))
 }
 
-fn is_valid_inbox_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains("..")
-        && name.ends_with(".md")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+async fn post_inbox_status(
+    State(state): State<DashboardState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<InboxStatusRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _ = resolve_inbox_target(&state, &name)?;
+    let paths = state.store.paths();
+    let mut status_map = crate::tools::inbox_tool::load_inbox_state(paths);
+    status_map.insert(name.clone(), req.status);
+    crate::tools::inbox_tool::save_inbox_state(paths, &status_map).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to save inbox state: {err}") })),
+        )
+    })?;
+    Ok(Json(json!({ "name": name, "status": req.status })))
+}
+
+async fn delete_inbox_item(
+    State(state): State<DashboardState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let canonical_target = resolve_inbox_target(&state, &name)?;
+    fs::remove_file(&canonical_target).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to delete inbox file: {err}") })),
+        )
+    })?;
+    let paths = state.store.paths();
+    let mut status_map = crate::tools::inbox_tool::load_inbox_state(paths);
+    if status_map.remove(&name).is_some() {
+        crate::tools::inbox_tool::save_inbox_state(paths, &status_map).map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to update inbox state: {err}") })),
+            )
+        })?;
+    }
+    Ok(Json(json!({ "deleted": name })))
+}
+
+async fn post_clear_done_inbox(
+    State(state): State<DashboardState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let paths = state.store.paths();
+    let inbox_dir = paths.inbox_dir();
+    let mut status_map = crate::tools::inbox_tool::load_inbox_state(paths);
+    let mut deleted = 0usize;
+
+    if let Ok(canonical_dir) = fs::canonicalize(&inbox_dir) {
+        if let Ok(entries) = fs::read_dir(&canonical_dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !crate::tools::inbox_tool::is_valid_inbox_filename(&name) {
+                    continue;
+                }
+                if status_map.get(&name).copied()
+                    == Some(crate::tools::inbox_tool::InboxItemStatus::Done)
+                {
+                    if let Ok(canonical_target) = fs::canonicalize(entry.path()) {
+                        if canonical_target.starts_with(&canonical_dir)
+                            && fs::remove_file(&canonical_target).is_ok()
+                        {
+                            status_map.remove(&name);
+                            deleted += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune any stale keys for files no longer present in inbox_dir.
+    status_map.retain(|name, _| inbox_dir.join(name).is_file());
+    crate::tools::inbox_tool::save_inbox_state(paths, &status_map).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to update inbox state: {err}") })),
+        )
+    })?;
+
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 fn config_err_to_http(err: ConfigError) -> (StatusCode, Json<Value>) {
@@ -706,5 +817,88 @@ mod tests {
         assert_eq!(modules[1]["skills_enabled"], 1);
         assert_eq!(modules[2]["status"], "coming_soon");
         assert_eq!(modules[3]["tier"], "pro");
+    }
+
+    #[tokio::test]
+    async fn inbox_lifecycle_status_delete_and_clear_done_prune_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let inbox_dir = state.store.paths().inbox_dir();
+        fs::write(inbox_dir.join("1000-a.md"), "# Task A\n").expect("write a");
+        fs::write(inbox_dir.join("2000-b.md"), "# Task B\n").expect("write b");
+
+        let app = build_router(state.clone());
+
+        // Mark 1000-a.md as done.
+        let mark_done = Request::builder()
+            .method(Method::POST)
+            .uri("/api/inbox/1000-a.md/status")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"status":"done"}"#))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(mark_done).await.expect("resp").status(),
+            StatusCode::OK
+        );
+
+        // GET /api/inbox returns status per item.
+        let list_req = Request::builder()
+            .uri("/api/inbox")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let list_resp = app.clone().oneshot(list_req).await.expect("resp");
+        let list_val: Value = serde_json::from_slice(
+            &to_bytes(list_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        let files = list_val["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "2000-b.md");
+        assert_eq!(files[0]["status"], "pending");
+        assert_eq!(files[1]["name"], "1000-a.md");
+        assert_eq!(files[1]["status"], "done");
+
+        // Clear done removes 1000-a.md and prunes inbox_state.json.
+        let clear_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/inbox/clear-done")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let clear_resp = app.clone().oneshot(clear_req).await.expect("resp");
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_val: Value = serde_json::from_slice(
+            &to_bytes(clear_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(clear_val["deleted"], 1);
+        assert!(!inbox_dir.join("1000-a.md").exists());
+        assert!(
+            !crate::tools::inbox_tool::load_inbox_state(state.store.paths())
+                .contains_key("1000-a.md")
+        );
+
+        // Delete 2000-b.md directly.
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/inbox/2000-b.md")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.oneshot(del_req).await.expect("resp").status(),
+            StatusCode::OK
+        );
+        assert!(!inbox_dir.join("2000-b.md").exists());
     }
 }

@@ -72,6 +72,10 @@ impl AppPaths {
         self.data_dir.join("inbox")
     }
 
+    pub fn inbox_state_path(&self) -> PathBuf {
+        self.data_dir.join("inbox_state.json")
+    }
+
     /// Ensures `data_dir` and `inbox_dir` exist on disk.
     pub fn ensure_dirs(&self) -> Result<(), PathError> {
         for dir in [&self.data_dir, &self.inbox_dir()] {
