@@ -59,13 +59,18 @@ fn collect_skill_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if name == ".git" || name == "node_modules" || name == "target" {
                 continue;
             }
-            collect_skill_dirs(&path, depth + 1, out);
+            collect_skill_dirs(&entry.path(), depth + 1, out);
         }
     }
 }
@@ -154,10 +159,16 @@ fn collect_files_recursive(skill_root: &Path, dir: &Path, out: &mut Vec<String>)
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_files_recursive(skill_root, &path, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(skill_root) {
                 if !is_sensitive_relative_path(rel) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));

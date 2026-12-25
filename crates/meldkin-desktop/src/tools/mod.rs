@@ -9,7 +9,7 @@ pub mod skill_tools;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meldkin_protocol::jsonrpc::{
@@ -78,8 +78,8 @@ impl ToolError {
 /// Shared execution context for all local MCP tools.
 pub struct ToolContext {
     pub paths: AppPaths,
-    pub guard: Arc<PathGuard>,
-    pub skills: Arc<Vec<LoadedSkill>>,
+    guard: RwLock<Arc<PathGuard>>,
+    skills: RwLock<Arc<Vec<LoadedSkill>>>,
     audit_lock: Mutex<()>,
 }
 
@@ -87,10 +87,45 @@ impl ToolContext {
     pub fn new(paths: AppPaths, guard: PathGuard, skills: Vec<LoadedSkill>) -> Self {
         Self {
             paths,
-            guard: Arc::new(guard),
-            skills: Arc::new(skills),
+            guard: RwLock::new(Arc::new(guard)),
+            skills: RwLock::new(Arc::new(skills)),
             audit_lock: Mutex::new(()),
         }
+    }
+
+    /// Returns a cheap `Arc` snapshot of the current [`PathGuard`].
+    pub fn guard_snapshot(&self) -> Arc<PathGuard> {
+        self.guard
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// Returns a cheap `Arc` snapshot of the currently loaded skills.
+    pub fn skills_snapshot(&self) -> Arc<Vec<LoadedSkill>> {
+        self.skills
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// Hot-reloads the active [`PathGuard`] without restarting the process.
+    pub fn reload_roots(&self, new_guard: PathGuard) {
+        let mut guard = self.guard.write().unwrap_or_else(|err| err.into_inner());
+        *guard = Arc::new(new_guard);
+    }
+
+    /// Hot-reloads the loaded skill catalog without restarting the process.
+    pub fn reload_skills(&self, new_skills: Vec<LoadedSkill>) {
+        let mut skills = self.skills.write().unwrap_or_else(|err| err.into_inner());
+        *skills = Arc::new(new_skills);
+    }
+
+    /// Returns `(roots_count, enabled_skills_count)` for status heartbeats.
+    pub fn roots_and_skills_counts(&self) -> (u32, u32) {
+        let roots_count = self.guard_snapshot().roots().len() as u32;
+        let skills_enabled = self.skills_snapshot().iter().filter(|s| s.enabled).count() as u32;
+        (roots_count, skills_enabled)
     }
 
     async fn append_audit_log(
@@ -338,8 +373,8 @@ impl ToolDispatcher {
         let ctx = Arc::clone(&self.ctx);
         match tool_name {
             TOOL_LIST_ROOTS => {
-                spawn_tool(move || Ok(fs_tools::list_roots(&ctx.guard, allowed_roots.as_deref())))
-                    .await
+                let guard = ctx.guard_snapshot();
+                spawn_tool(move || Ok(fs_tools::list_roots(&guard, allowed_roots.as_deref()))).await
             }
             TOOL_LIST_DIR => {
                 #[derive(Deserialize)]
@@ -348,9 +383,10 @@ impl ToolDispatcher {
                     path: Option<String>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     fs_tools::list_dir(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         args.path.as_deref(),
                         allowed_roots.as_deref(),
@@ -365,13 +401,9 @@ impl ToolDispatcher {
                     path: String,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
-                    fs_tools::read_file(
-                        &ctx.guard,
-                        &args.root,
-                        &args.path,
-                        allowed_roots.as_deref(),
-                    )
+                    fs_tools::read_file(&guard, &args.root, &args.path, allowed_roots.as_deref())
                 })
                 .await
             }
@@ -384,9 +416,10 @@ impl ToolDispatcher {
                     end_line: usize,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     fs_tools::read_file_lines(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         &args.path,
                         args.start_line,
@@ -403,9 +436,10 @@ impl ToolDispatcher {
                     requests: Vec<BatchReadItem>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     fs_tools::read_code_batch(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         &args.requests,
                         allowed_roots.as_deref(),
@@ -422,9 +456,10 @@ impl ToolDispatcher {
                     max_results: Option<usize>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     search_tools::find_files(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         &args.pattern,
                         args.path.as_deref(),
@@ -448,9 +483,10 @@ impl ToolDispatcher {
                     max_results: Option<usize>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     search_tools::search_code(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         &args.query,
                         args.path.as_deref(),
@@ -470,9 +506,10 @@ impl ToolDispatcher {
                     path: String,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     search_tools::list_symbols(
-                        &ctx.guard,
+                        &guard,
                         &args.root,
                         &args.path,
                         allowed_roots.as_deref(),
@@ -489,8 +526,9 @@ impl ToolDispatcher {
                     target: Option<String>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 git_tool::git_audit(
-                    &ctx.guard,
+                    &guard,
                     &args.root,
                     args.mode,
                     args.limit,
@@ -507,10 +545,11 @@ impl ToolDispatcher {
                     body: String,
                 }
                 let args: Args = parse_args(arguments)?;
+                let guard = ctx.guard_snapshot();
                 spawn_tool(move || {
                     inbox_tool::submit_task_spec(
                         &ctx.paths,
-                        Some(&ctx.guard),
+                        Some(&guard),
                         &scope,
                         &args.title,
                         args.root.as_deref(),
@@ -520,7 +559,10 @@ impl ToolDispatcher {
                 })
                 .await
             }
-            TOOL_LIST_SKILLS => spawn_tool(move || Ok(skill_tools::list_skills(&ctx.skills))).await,
+            TOOL_LIST_SKILLS => {
+                let skills = ctx.skills_snapshot();
+                spawn_tool(move || Ok(skill_tools::list_skills(&skills))).await
+            }
             TOOL_GET_SKILL_INSTRUCTIONS => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -528,9 +570,10 @@ impl ToolDispatcher {
                     resource_path: Option<String>,
                 }
                 let args: Args = parse_args(arguments)?;
+                let skills = ctx.skills_snapshot();
                 spawn_tool(move || {
                     skill_tools::get_skill_instructions(
-                        &ctx.skills,
+                        &skills,
                         &args.skill_id,
                         args.resource_path.as_deref(),
                     )
@@ -709,5 +752,37 @@ mod tests {
             ToolError::Cancelled.into_jsonrpc().code,
             ERR_GATEWAY_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn live_reload_updates_roots_and_skills() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        fs::create_dir_all(&ws1).expect("ws1");
+        fs::create_dir_all(&ws2).expect("ws2");
+
+        let paths = AppPaths::from_data_dir(dir.path().join("data"));
+        let guard1 = PathGuard::new(vec![RootEntry {
+            id: "ws1".to_owned(),
+            path: ws1,
+        }])
+        .expect("guard1");
+        let ctx = Arc::new(ToolContext::new(paths, guard1, vec![]));
+        assert_eq!(ctx.roots_and_skills_counts(), (1, 0));
+
+        let guard2 = PathGuard::new(vec![
+            RootEntry {
+                id: "ws1".to_owned(),
+                path: dir.path().join("ws1"),
+            },
+            RootEntry {
+                id: "ws2".to_owned(),
+                path: ws2,
+            },
+        ])
+        .expect("guard2");
+        ctx.reload_roots(guard2);
+        assert_eq!(ctx.roots_and_skills_counts(), (2, 0));
     }
 }
