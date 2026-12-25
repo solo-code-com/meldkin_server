@@ -63,13 +63,19 @@ def export_public_client(out_dir: Path, run_tests: bool = True) -> None:
     else:
         (out_dir / ".gitignore").write_text("/target\nCargo.lock\n", encoding="utf-8")
 
+    env = os.environ.copy()
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir():
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
+
     if run_tests:
-        env = os.environ.copy()
-        cargo_bin = Path.home() / ".cargo" / "bin"
-        if cargo_bin.is_dir():
-            env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
         print(f"Running `cargo test --workspace` in {out_dir} ...")
         res = subprocess.run(["cargo", "test", "--workspace"], cwd=out_dir, env=env, check=False)
+        if res.returncode != 0:
+            raise SystemExit(res.returncode)
+    else:
+        print(f"Generating `Cargo.lock` in {out_dir} ...")
+        res = subprocess.run(["cargo", "generate-lockfile"], cwd=out_dir, env=env, check=False)
         if res.returncode != 0:
             raise SystemExit(res.returncode)
 
