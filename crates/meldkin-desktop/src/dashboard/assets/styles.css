@@ -121,3 +121,9 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border);
 }
 .toast.error { background: #991b1b; }
 .hidden { display: none; }
+.module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.module-card { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
+.module-card h3 { margin: 0 0 6px 0; font-size: 0.95rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.module-card p { margin: 0; font-size: 0.85rem; color: var(--muted); }
+.pill { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: #334155; color: var(--text); text-transform: uppercase; }
+.pill.active { background: #166534; }

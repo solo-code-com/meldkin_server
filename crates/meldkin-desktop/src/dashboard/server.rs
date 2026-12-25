@@ -91,6 +91,7 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/roots/{id}", delete(delete_root))
         .route("/skills", get(get_skills))
         .route("/skills/toggle", post(post_toggle_skill))
+        .route("/modules", get(get_modules))
         .route("/audit", get(get_audit))
         .route("/inbox", get(get_inbox))
         .route("/inbox/{name}", get(get_inbox_item))
@@ -357,6 +358,62 @@ async fn post_toggle_skill(
     Ok(Json(json!({ "skills": dtos })))
 }
 
+#[derive(Serialize)]
+struct ModuleDto {
+    id: &'static str,
+    name: &'static str,
+    status: &'static str,
+    tier: &'static str,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills_enabled: Option<u32>,
+}
+
+async fn get_modules(State(state): State<DashboardState>) -> Json<Value> {
+    let (_, skills_enabled) = state.store.tool_context().roots_and_skills_counts();
+    let modules = vec![
+        ModuleDto {
+            id: "workspace-core",
+            name: "Workspace & Git Tools",
+            status: "active",
+            tier: "free",
+            description: "9 read-only workspace/git tools + isolated inbox/ task spec writer."
+                .to_owned(),
+            skills_enabled: None,
+        },
+        ModuleDto {
+            id: "local-skills",
+            name: "Local Skill Catalog",
+            status: "active",
+            tier: "free",
+            description: format!(
+                "SKILL.md frontmatter & references/ discovery ({skills_enabled} enabled)."
+            ),
+            skills_enabled: Some(skills_enabled),
+        },
+        ModuleDto {
+            id: "project-memory",
+            name: "Project Memory & Context Packer",
+            status: "coming_soon",
+            tier: "pro",
+            description:
+                "Cross-AI auto-compacted project state shared across Gemini, Claude, and ChatGPT."
+                    .to_owned(),
+            skills_enabled: None,
+        },
+        ModuleDto {
+            id: "safe-db-explorer",
+            name: "Safe DB Explorer",
+            status: "coming_soon",
+            tier: "pro",
+            description: "Read-only SQLite/Postgres inspection with automatic PII masking."
+                .to_owned(),
+            skills_enabled: None,
+        },
+    ];
+    Json(json!({ "modules": modules }))
+}
+
 async fn get_audit(State(state): State<DashboardState>) -> Json<Value> {
     let path = state.store.paths().audit_log_path();
     let Ok(raw) = fs::read_to_string(path) else {
@@ -603,5 +660,51 @@ mod tests {
             app.oneshot(good_inbox).await.expect("resp").status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn modules_api_returns_four_modules_with_dynamic_skills_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let catalog = tmp.path().join("skills");
+        let skill_dir = catalog.join("demo-mod-skill");
+        fs::create_dir_all(&skill_dir).expect("skill_dir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Demo\ndescription: Test\n---\n\nBody.\n",
+        )
+        .expect("SKILL.md");
+
+        let state = make_test_state(tmp.path());
+        state
+            .store
+            .update_config(ConfigUpdate {
+                skill_catalog_dirs: Some(vec![catalog]),
+                ..Default::default()
+            })
+            .expect("set catalog");
+        state
+            .store
+            .toggle_skill("demo-mod-skill", true)
+            .expect("enable skill");
+
+        let app = build_router(state.clone());
+        let req = Request::builder()
+            .uri("/api/modules")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        let modules = val["modules"].as_array().expect("modules array");
+        assert_eq!(modules.len(), 4);
+        assert_eq!(modules[0]["id"], "workspace-core");
+        assert_eq!(modules[0]["status"], "active");
+        assert_eq!(modules[1]["id"], "local-skills");
+        assert_eq!(modules[1]["skills_enabled"], 1);
+        assert_eq!(modules[2]["status"], "coming_soon");
+        assert_eq!(modules[3]["tier"], "pro");
     }
 }

@@ -18,6 +18,7 @@
       <button class="tab active" data-tab="status">Status &amp; Kill Switch</button>
       <button class="tab" data-tab="roots">Roots</button>
       <button class="tab" data-tab="skills">Skills</button>
+      <button class="tab" data-tab="modules">Modules</button>
       <button class="tab" data-tab="audit">Audit &amp; Inbox</button>
     </nav>
   </header>
@@ -89,6 +90,17 @@
           <thead><tr><th>Name</th><th>Category</th><th>Tier</th><th>Refs</th><th>Enabled</th></tr></thead>
           <tbody id="skills-tbody"></tbody>
         </table>
+      </div>
+    </section>
+
+    <section id="tab-modules" class="panel">
+      <div class="card">
+        <h2>Installed (Free Core)</h2>
+        <div id="modules-active" class="module-grid"></div>
+      </div>
+      <div class="card">
+        <h2>Upcoming Add-ons</h2>
+        <div id="modules-upcoming" class="module-grid"></div>
       </div>
     </section>
 

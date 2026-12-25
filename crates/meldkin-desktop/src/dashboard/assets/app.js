@@ -227,10 +227,40 @@
     }
   };
 
+  async function loadModules() {
+    const data = await api('/api/modules');
+    const activeEl = document.getElementById('modules-active');
+    const upcomingEl = document.getElementById('modules-upcoming');
+    activeEl.replaceChildren();
+    upcomingEl.replaceChildren();
+
+    (data.modules || []).forEach((m) => {
+      const card = document.createElement('div');
+      card.className = 'module-card';
+      const title = document.createElement('h3');
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = m.name;
+      const pill = document.createElement('span');
+      pill.className = m.status === 'active' ? 'pill active' : 'pill';
+      pill.textContent = m.status === 'active' ? `${m.tier} • active` : `${m.tier} • coming soon`;
+      title.append(nameSpan, pill);
+
+      const desc = document.createElement('p');
+      desc.textContent = m.description;
+      card.append(title, desc);
+
+      if (m.status === 'active') {
+        activeEl.appendChild(card);
+      } else {
+        upcomingEl.appendChild(card);
+      }
+    });
+  }
+
   document.getElementById('refresh-audit-btn').onclick = () => loadAudit().catch((e) => showToast(e.message, true));
   document.getElementById('refresh-inbox-btn').onclick = () => loadInbox().catch((e) => showToast(e.message, true));
 
-  Promise.all([loadStatus(), loadConfig(), loadRoots(), loadSkills(), loadAudit(), loadInbox()])
+  Promise.all([loadStatus(), loadConfig(), loadRoots(), loadSkills(), loadModules(), loadAudit(), loadInbox()])
     .catch((err) => showToast(err.message, true));
   setInterval(() => { loadStatus().catch(() => {}); }, 3000);
 })();
