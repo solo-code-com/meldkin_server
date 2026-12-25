@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "proce
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 rand = "0.8"
-axum = { version = "0.8", features = ["json", "form"] }
+axum = { version = "0.8", features = ["json", "form", "ws"] }
 rust-embed = "8"
 subtle = "2"
 tower = { version = "0.5", features = ["util"] }
