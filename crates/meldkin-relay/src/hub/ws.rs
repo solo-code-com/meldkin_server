@@ -106,16 +106,27 @@ async fn handle_ws_socket(
     let mut ping_interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     ping_interval.tick().await;
     let idle_timeout_ms = (state.config.ws_idle_timeout_secs as i64).saturating_mul(1_000);
+    let mut disconnect_rx = conn.subscribe_disconnect();
 
     loop {
+        if *disconnect_rx.borrow() {
+            let _ = conn.ws_tx.try_send(WsMessage::Error {
+                relay_req_id: None,
+                code: ERR_DEVICE_OFFLINE,
+                message: "device session closed by relay".to_owned(),
+            });
+            break;
+        }
         tokio::select! {
-            _ = conn.disconnect_notify.notified() => {
-                let _ = conn.ws_tx.try_send(WsMessage::Error {
-                    relay_req_id: None,
-                    code: ERR_DEVICE_OFFLINE,
-                    message: "device session closed by relay".to_owned(),
-                });
-                break;
+            _ = disconnect_rx.changed() => {
+                if *disconnect_rx.borrow() {
+                    let _ = conn.ws_tx.try_send(WsMessage::Error {
+                        relay_req_id: None,
+                        code: ERR_DEVICE_OFFLINE,
+                        message: "device session closed by relay".to_owned(),
+                    });
+                    break;
+                }
             }
             _ = ping_interval.tick() => {
                 let now = now_unix_millis();
@@ -196,6 +207,7 @@ async fn handle_ws_socket(
     state
         .hub
         .remove_connection_if_matches(&user_id, &device_id, conn_id);
+    drop(ws_stream);
     drop(conn);
     let _ = writer.await;
     tracing::info!(%conn_id, user_id = %user_id, device_id = %device_id, "device WebSocket disconnected");

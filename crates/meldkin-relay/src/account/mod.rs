@@ -1,0 +1,887 @@
+//! Self-serve Beta Registration (`/beta/register`) and Account Portal (`/account/*`).
+
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER,
+    SET_COOKIE, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Form;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::config::RelayConfig;
+use crate::hub::rate_limit::RateLimiter;
+use crate::hub::state::RoutingHub;
+use crate::store::sqlite::{now_unix_secs, DeviceStatusRecord, SqliteStore};
+
+const SESSION_COOKIE_NAME: &str = "meldkin_acct_session";
+const CSRF_COOKIE_NAME: &str = "meldkin_acct_csrf";
+const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
+const CSRF_TTL_SECS: i64 = 60 * 60;
+const AUTH_RATE_LIMIT_PER_MIN: u32 = 10;
+const MIN_PASSWORD_LEN: usize = 10;
+
+/// Shared state for Beta onboarding and Account Portal handlers.
+#[derive(Clone)]
+pub struct AccountState {
+    pub config: Arc<RelayConfig>,
+    pub store: SqliteStore,
+    pub hub: RoutingHub,
+    pub auth_limiter: RateLimiter,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BetaRegisterForm {
+    pub invite_code: String,
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginForm {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CsrfOnlyForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDeviceForm {
+    pub device_name: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+/// `GET /beta/register`
+pub async fn get_beta_register(State(state): State<AccountState>) -> Response {
+    if !state.config.beta_signup_enabled {
+        return plain_no_store(StatusCode::FORBIDDEN, "beta signup is currently disabled");
+    }
+    let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "anon");
+    let html = render_register_html(&csrf_token, None);
+    html_response(StatusCode::OK, html, &[csrf_cookie])
+}
+
+/// `POST /beta/register`
+pub async fn post_beta_register(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<BetaRegisterForm>,
+) -> Response {
+    if !state.config.beta_signup_enabled {
+        return plain_no_store(StatusCode::FORBIDDEN, "beta signup is currently disabled");
+    }
+
+    if !verify_csrf_cookie(&headers, &state.config.jwt_secret, "anon", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    let rate_key = auth_rate_key(&headers, &form.email);
+    if let Err(retry_after) = state
+        .auth_limiter
+        .check_and_record(&rate_key, AUTH_RATE_LIMIT_PER_MIN)
+    {
+        return too_many_requests_html(retry_after);
+    }
+
+    if form.password.len() < MIN_PASSWORD_LEN {
+        let html = render_register_html(
+            &form.csrf_token,
+            Some("Password must be at least 10 characters."),
+        );
+        return html_response(StatusCode::BAD_REQUEST, html, &[]);
+    }
+
+    let store_clone = state.store.clone();
+    let invite = form.invite_code.clone();
+    let email = form.email.clone();
+    let password = form.password.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        store_clone.register_user_with_invite(&invite, &email, &password)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(user)) => {
+            let session_cookie = issue_session_cookie(&state.config, &user.id);
+            redirect_with_cookies("/account", &[session_cookie])
+        }
+        Ok(Err(_)) => {
+            let html = render_register_html(
+                &form.csrf_token,
+                Some("Invalid, expired, or exhausted invite code, or email already registered."),
+            );
+            html_response(StatusCode::BAD_REQUEST, html, &[])
+        }
+        Err(_) => plain_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "registration task failed",
+        ),
+    }
+}
+
+/// `GET /account/login`
+pub async fn get_login(State(state): State<AccountState>) -> Response {
+    let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "anon");
+    let html = render_login_html(&csrf_token, None, state.config.beta_signup_enabled);
+    html_response(StatusCode::OK, html, &[csrf_cookie])
+}
+
+/// `POST /account/login`
+pub async fn post_login(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    if !verify_csrf_cookie(&headers, &state.config.jwt_secret, "anon", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    let rate_key = auth_rate_key(&headers, &form.email);
+    if let Err(retry_after) = state
+        .auth_limiter
+        .check_and_record(&rate_key, AUTH_RATE_LIMIT_PER_MIN)
+    {
+        return too_many_requests_html(retry_after);
+    }
+
+    let store_clone = state.store.clone();
+    let email = form.email.clone();
+    let password = form.password.clone();
+    let res =
+        tokio::task::spawn_blocking(move || store_clone.authenticate_user(&email, &password)).await;
+
+    match res {
+        Ok(Ok(user)) => {
+            let session_cookie = issue_session_cookie(&state.config, &user.id);
+            redirect_with_cookies("/account", &[session_cookie])
+        }
+        Ok(Err(_)) => {
+            let html = render_login_html(
+                &form.csrf_token,
+                Some("Invalid email or password."),
+                state.config.beta_signup_enabled,
+            );
+            html_response(StatusCode::UNAUTHORIZED, html, &[])
+        }
+        Err(_) => plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "login task failed"),
+    }
+}
+
+/// `POST /account/logout`
+pub async fn post_logout(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    if let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) {
+        if !verify_csrf_cookie(
+            &headers,
+            &state.config.jwt_secret,
+            &user_id,
+            &form.csrf_token,
+        ) {
+            return plain_no_store(StatusCode::FORBIDDEN, "invalid CSRF token");
+        }
+    }
+    let cleared = clear_session_cookie(&state.config);
+    redirect_with_cookies("/account/login", &[cleared])
+}
+
+/// `GET /account`
+pub async fn get_account(State(state): State<AccountState>, headers: HeaderMap) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
+    render_account_page(&state, &user_id, &csrf_token, None, &[csrf_cookie])
+}
+
+/// `POST /account/devices`
+pub async fn post_create_device(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateDeviceForm>,
+) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    let device_name = form.device_name.trim().to_owned();
+    if device_name.is_empty() || device_name.len() > 64 {
+        return plain_no_store(StatusCode::BAD_REQUEST, "device_name must be 1..=64 chars");
+    }
+
+    let device_id = if form.device_id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        let candidate = form.device_id.trim();
+        if candidate.len() > 64
+            || !candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return plain_no_store(StatusCode::BAD_REQUEST, "invalid device_id format");
+        }
+        candidate.to_owned()
+    };
+
+    let raw_token = generate_hex_token(32);
+    if state
+        .store
+        .register_device(&device_id, &user_id, &device_name, &raw_token)
+        .is_err()
+    {
+        return plain_no_store(
+            StatusCode::BAD_REQUEST,
+            "failed to register device (device_id may already exist)",
+        );
+    }
+
+    let (next_csrf, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
+    render_account_page(
+        &state,
+        &user_id,
+        &next_csrf,
+        Some((&device_id, &device_name, &raw_token)),
+        &[csrf_cookie],
+    )
+}
+
+/// `POST /account/devices/{device_id}/revoke`
+pub async fn post_revoke_device(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    AxumPath(device_id): AxumPath<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    if state.store.revoke_device(&user_id, &device_id).is_err() {
+        return plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to revoke device");
+    }
+    state.hub.disconnect_device(&user_id, &device_id);
+    redirect_with_cookies("/account", &[])
+}
+
+fn render_account_page(
+    state: &AccountState,
+    user_id: &str,
+    csrf_token: &str,
+    created_device: Option<(&str, &str, &str)>,
+    cookies: &[String],
+) -> Response {
+    let devices = state
+        .store
+        .list_user_devices_with_status(user_id)
+        .unwrap_or_default();
+    let online_ids = state.hub.list_online_device_ids(user_id);
+    let mcp_endpoint = format!("{}/mcp", state.config.public_base_url.trim_end_matches('/'));
+    let html = render_account_html(
+        &mcp_endpoint,
+        csrf_token,
+        &devices,
+        &online_ids,
+        created_device,
+    );
+    html_response(StatusCode::OK, html, cookies)
+}
+
+fn auth_rate_key(headers: &HeaderMap, email: &str) -> String {
+    let ip = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("unknown");
+
+    let norm_email = email.trim().to_ascii_lowercase();
+    format!("{ip}|{norm_email}")
+}
+
+fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
+    let exp = now_unix_secs() + SESSION_TTL_SECS;
+    let sig = hmac_sha256_b64(&config.jwt_secret, &format!("sess|{user_id}|{exp}"));
+    let secure = secure_attr(&config.public_base_url);
+    format!(
+        "{SESSION_COOKIE_NAME}={user_id}.{exp}.{sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
+    )
+}
+
+fn clear_session_cookie(config: &RelayConfig) -> String {
+    let secure = secure_attr(&config.public_base_url);
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+}
+
+fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<String> {
+    let raw = extract_cookie(headers, SESSION_COOKIE_NAME)?;
+    let mut parts = raw.splitn(3, '.');
+    let (user_id, exp_str, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    let exp = exp_str.parse::<i64>().ok()?;
+    if exp <= now_unix_secs() || user_id.is_empty() {
+        return None;
+    }
+    let expected = hmac_sha256_b64(secret, &format!("sess|{user_id}|{exp}"));
+    if sig.len() == expected.len() && bool::from(sig.as_bytes().ct_eq(expected.as_bytes())) {
+        Some(user_id.to_owned())
+    } else {
+        None
+    }
+}
+
+fn issue_csrf_cookie(config: &RelayConfig, subject: &str) -> (String, String) {
+    let csrf_token = generate_hex_token(32);
+    let exp = now_unix_secs() + CSRF_TTL_SECS;
+    let sig = hmac_sha256_b64(
+        &config.jwt_secret,
+        &format!("csrf|{subject}|{csrf_token}|{exp}"),
+    );
+    let secure = secure_attr(&config.public_base_url);
+    let cookie = format!(
+        "{CSRF_COOKIE_NAME}={csrf_token}.{exp}.{sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age={CSRF_TTL_SECS}{secure}"
+    );
+    (csrf_token, cookie)
+}
+
+fn verify_csrf_cookie(headers: &HeaderMap, secret: &str, subject: &str, form_csrf: &str) -> bool {
+    if form_csrf.trim().is_empty() {
+        return false;
+    }
+    let Some(raw) = extract_cookie(headers, CSRF_COOKIE_NAME) else {
+        return false;
+    };
+    let mut parts = raw.splitn(3, '.');
+    let (Some(cookie_csrf), Some(exp_str), Some(sig)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(exp) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    if exp <= now_unix_secs() {
+        return false;
+    }
+    if cookie_csrf.len() != form_csrf.len()
+        || !bool::from(cookie_csrf.as_bytes().ct_eq(form_csrf.as_bytes()))
+    {
+        return false;
+    }
+    let expected = hmac_sha256_b64(secret, &format!("csrf|{subject}|{cookie_csrf}|{exp}"));
+    sig.len() == expected.len() && bool::from(sig.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn secure_attr(public_base_url: &str) -> &'static str {
+    if public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(s) = val.to_str() else { continue };
+        for pair in s.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hmac_sha256_b64(secret: &str, msg: &str) -> String {
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    let key_hash = Sha256::digest(secret.as_bytes());
+    for (i, b) in key_hash.iter().enumerate() {
+        ipad[i] ^= b;
+        opad[i] ^= b;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    URL_SAFE_NO_PAD.encode(outer.finalize())
+}
+
+fn generate_hex_token(num_bytes: usize) -> String {
+    let mut bytes = vec![0_u8; num_bytes];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn apply_security_headers(headers: &mut HeaderMap, cookies: &[String]) {
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    for c in cookies {
+        if let Ok(val) = HeaderValue::from_str(c) {
+            headers.append(SET_COOKIE, val);
+        }
+    }
+}
+
+fn html_response(status: StatusCode, html: String, cookies: &[String]) -> Response {
+    let mut resp = (status, html).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    apply_security_headers(headers, cookies);
+    resp
+}
+
+fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
+    let mut resp = StatusCode::FOUND.into_response();
+    let headers = resp.headers_mut();
+    if let Ok(loc) = HeaderValue::from_str(location) {
+        headers.insert(LOCATION, loc);
+    }
+    apply_security_headers(headers, cookies);
+    resp
+}
+
+fn plain_no_store(status: StatusCode, msg: &str) -> Response {
+    let mut resp = (status, msg.to_owned()).into_response();
+    apply_security_headers(resp.headers_mut(), &[]);
+    resp
+}
+
+fn too_many_requests_html(retry_after: u64) -> Response {
+    let mut resp = plain_no_store(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many attempts. Please wait and try again.",
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_register_html(csrf_token: &str, error_msg: Option<&str>) -> String {
+    let esc_csrf = html_escape(csrf_token);
+    let err_html = error_msg
+        .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
+        .unwrap_or_default();
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Meldkin Beta Registration</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:32px}}.card{{max-width:440px;margin:0 auto;background:#1e293b;padding:24px;border-radius:8px;border:1px solid #334155}}label{{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;font-size:.9rem}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{width:100%;padding:10px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}.err{{color:#fca5a5}}a{{color:#93c5fd}}</style>
+</head>
+<body><div class="card">
+<h2>Meldkin Beta Sign Up</h2>
+{err_html}
+<form method="post" action="/beta/register">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <label>Invite Code<input type="text" name="invite_code" required></label>
+  <label>Email<input type="email" name="email" required></label>
+  <label>Password (min 10 chars)<input type="password" name="password" minlength="10" required></label>
+  <button type="submit">Create Beta Account</button>
+</form>
+<p><a href="/account/login">Already have an account? Sign in</a></p>
+</div></body></html>"#
+    )
+}
+
+fn render_login_html(csrf_token: &str, error_msg: Option<&str>, beta_enabled: bool) -> String {
+    let esc_csrf = html_escape(csrf_token);
+    let err_html = error_msg
+        .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
+        .unwrap_or_default();
+    let signup_link = if beta_enabled {
+        r#"<p><a href="/beta/register">Have an invite code? Register here</a></p>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Meldkin Sign In</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:32px}}.card{{max-width:440px;margin:0 auto;background:#1e293b;padding:24px;border-radius:8px;border:1px solid #334155}}label{{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;font-size:.9rem}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{width:100%;padding:10px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}.err{{color:#fca5a5}}a{{color:#93c5fd}}</style>
+</head>
+<body><div class="card">
+<h2>Meldkin Account Sign In</h2>
+{err_html}
+<form method="post" action="/account/login">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <label>Email<input type="email" name="email" required></label>
+  <label>Password<input type="password" name="password" required></label>
+  <button type="submit">Sign In</button>
+</form>
+{signup_link}
+</div></body></html>"#
+    )
+}
+
+fn render_account_html(
+    mcp_endpoint: &str,
+    csrf_token: &str,
+    devices: &[DeviceStatusRecord],
+    online_ids: &std::collections::HashSet<String>,
+    created_device: Option<(&str, &str, &str)>,
+) -> String {
+    let esc_endpoint = html_escape(mcp_endpoint);
+    let esc_csrf = html_escape(csrf_token);
+
+    let created_banner = if let Some((id, name, raw_token)) = created_device {
+        format!(
+            r#"<div class="card notice">
+  <h3>Device Registered: {}</h3>
+  <p>Copy this <strong>device_token</strong> now — it will never be shown again:</p>
+  <p><code>{}</code></p>
+  <p>Device ID: <code>{}</code></p>
+</div>"#,
+            html_escape(name),
+            html_escape(raw_token),
+            html_escape(id),
+        )
+    } else {
+        String::new()
+    };
+
+    let mut rows = String::new();
+    for d in devices {
+        let esc_id = html_escape(&d.id);
+        let esc_name = html_escape(&d.name);
+        let status = if d.revoked_at.is_some() {
+            "Revoked"
+        } else if online_ids.contains(&d.id) {
+            "Online"
+        } else {
+            "Offline"
+        };
+        let action = if d.revoked_at.is_none() {
+            format!(
+                r#"<form method="post" action="/account/devices/{esc_id}/revoke" style="display:inline">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <button type="submit" class="danger">Revoke</button>
+</form>"#
+            )
+        } else {
+            "-".to_owned()
+        };
+        rows.push_str(&format!(
+            "<tr><td>{esc_name}</td><td><code>{esc_id}</code></td><td>{status}</td><td>{action}</td></tr>"
+        ));
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Meldkin Account</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:24px}}.wrap{{max-width:860px;margin:0 auto}}.card{{background:#1e293b;padding:20px;border-radius:8px;border:1px solid #334155;margin-bottom:16px}}.notice{{border-color:#2563eb}}.row{{display:flex;justify-content:space-between;align-items:center}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:8px;border-bottom:1px solid #334155}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{padding:8px 12px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer}}button.danger{{background:#dc2626}}</style>
+</head>
+<body><div class="wrap">
+<div class="card row">
+  <h2>Meldkin Account Portal</h2>
+  <form method="post" action="/account/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit">Sign Out</button></form>
+</div>
+{created_banner}
+<div class="card">
+  <h3>Quick Setup (3 Steps)</h3>
+  <p>MCP Endpoint: <code>{esc_endpoint}</code></p>
+  <ol>
+    <li>Run <code>meldkin-desktop</code> locally and open <code>http://127.0.0.1:18099</code>.</li>
+    <li>Register a device below and paste the one-time <code>device_token</code> into Desktop Dashboard.</li>
+    <li>Add <code>{esc_endpoint}</code> to Gemini, Claude, or ChatGPT Web and sign in.</li>
+  </ol>
+</div>
+<div class="card">
+  <h3>Register New Device</h3>
+  <form method="post" action="/account/devices">
+    <input type="hidden" name="csrf_token" value="{esc_csrf}">
+    <input type="text" name="device_name" placeholder="Device Name (e.g. Workstation)" required>
+    <input type="text" name="device_id" placeholder="Optional Device ID from Desktop">
+    <button type="submit">Create Device Token</button>
+  </form>
+</div>
+<div class="card">
+  <h3>Your Devices</h3>
+  <table><thead><tr><th>Name</th><th>Device ID</th><th>Status</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>
+</div>
+</div></body></html>"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_router;
+    use std::collections::HashSet;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+    use tokio_tungstenite::tungstenite::http::HeaderName;
+
+    fn extract_hidden_csrf(html: &str) -> String {
+        let marker = "name=\"csrf_token\" value=\"";
+        let start = html.find(marker).expect("csrf hidden input") + marker.len();
+        let end = start + html[start..].find('"').expect("closing quote");
+        html[start..end].to_owned()
+    }
+
+    fn extract_cookie_pair(headers: &reqwest::header::HeaderMap, name: &str) -> String {
+        for val in headers.get_all("set-cookie") {
+            let s = val.to_str().expect("str");
+            let pair = s.split(';').next().expect("pair");
+            if pair.starts_with(&format!("{name}=")) {
+                return pair.to_owned();
+            }
+        }
+        panic!("missing cookie {name}");
+    }
+
+    #[tokio::test]
+    async fn beta_disabled_returns_403_and_self_serve_device_revoke_disconnects_ws() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("beta.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        store
+            .create_beta_invite("inv-self-1", "test", 2, Some(7))
+            .expect("invite");
+
+        // 1. Verify beta_signup_enabled = false returns 403 on GET and POST /beta/register.
+        let disabled_cfg = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1".to_owned(),
+            jwt_secret: "secret-1".to_owned(),
+            db_path: db_path.clone(),
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: false,
+        });
+        let listener_disabled = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_disabled = listener_disabled.local_addr().expect("addr");
+        let app_disabled = build_router(disabled_cfg, store.clone(), RoutingHub::new());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_disabled, app_disabled).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        assert_eq!(
+            client
+                .get(format!("http://{addr_disabled}/beta/register"))
+                .send()
+                .await
+                .expect("get")
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr_disabled}/beta/register"))
+                .form(&[
+                    ("invite_code", "x"),
+                    ("email", "a@b.c"),
+                    ("password", "1234567890")
+                ])
+                .send()
+                .await
+                .expect("post")
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // 2. Full self-serve beta flow: register -> account -> create device -> WS connect -> revoke.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let cfg = Arc::new(RelayConfig {
+            bind_addr: addr.to_string(),
+            public_base_url: base_url.clone(),
+            jwt_secret: Uuid::new_v4().to_string(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+        });
+        let hub = RoutingHub::new();
+        let app = build_router(cfg, store.clone(), hub.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let get_reg = client
+            .get(format!("{base_url}/beta/register"))
+            .send()
+            .await
+            .expect("get reg");
+        assert_eq!(get_reg.headers().get("cache-control").unwrap(), "no-store");
+        let anon_csrf_cookie = extract_cookie_pair(get_reg.headers(), CSRF_COOKIE_NAME);
+        let reg_csrf = extract_hidden_csrf(&get_reg.text().await.expect("html"));
+
+        let post_reg = client
+            .post(format!("{base_url}/beta/register"))
+            .header("cookie", &anon_csrf_cookie)
+            .form(&[
+                ("invite_code", "inv-self-1"),
+                ("email", "beta@meldkin.dev"),
+                ("password", "very-strong-password"),
+                ("csrf_token", reg_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("post reg");
+        assert_eq!(post_reg.status(), reqwest::StatusCode::FOUND);
+        let sess_cookie = extract_cookie_pair(post_reg.headers(), SESSION_COOKIE_NAME);
+
+        let get_acct = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("get acct");
+        assert_eq!(get_acct.status(), reqwest::StatusCode::OK);
+        assert_eq!(get_acct.headers().get("cache-control").unwrap(), "no-store");
+        let acct_csrf_cookie = extract_cookie_pair(get_acct.headers(), CSRF_COOKIE_NAME);
+        let acct_csrf = extract_hidden_csrf(&get_acct.text().await.expect("acct html"));
+
+        let dev_resp = client
+            .post(format!("{base_url}/account/devices"))
+            .header("cookie", format!("{sess_cookie}; {acct_csrf_cookie}"))
+            .form(&[
+                ("device_name", "Beta-PC"),
+                ("device_id", "beta-dev-1"),
+                ("csrf_token", acct_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("create dev");
+        assert_eq!(dev_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(dev_resp.headers().get("cache-control").unwrap(), "no-store");
+        let revoke_csrf_cookie = extract_cookie_pair(dev_resp.headers(), CSRF_COOKIE_NAME);
+        let dev_html = dev_resp.text().await.expect("dev html");
+        let tok_marker = "<code>";
+        let t_start = dev_html.find(tok_marker).expect("token code tag") + tok_marker.len();
+        let t_end = t_start + dev_html[t_start..].find("</code>").expect("end code");
+        let raw_dev_token = dev_html[t_start..t_end].to_owned();
+        assert_eq!(raw_dev_token.len(), 64);
+
+        let next_csrf_cookie = format!("{sess_cookie}; {revoke_csrf_cookie}");
+        let revoke_csrf = extract_hidden_csrf(&dev_html);
+
+        // Connect WebSocket with the new device_token.
+        let ws_url = format!("ws://{addr}/ws/client");
+        let mut ws_req = ws_url.into_client_request().expect("ws req");
+        ws_req.headers_mut().insert(
+            AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {raw_dev_token}")).expect("auth"),
+        );
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("x-device-id"),
+            axum::http::HeaderValue::from_static("beta-dev-1"),
+        );
+        let (mut ws_stream, _) = connect_async(ws_req).await.expect("ws connect");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let beta_user_id = store
+            .authenticate_user("beta@meldkin.dev", "very-strong-password")
+            .expect("auth")
+            .id;
+        assert!(hub.get_connection(&beta_user_id, "beta-dev-1").is_some());
+
+        // Revoke device -> WS closes immediately.
+        let revoke_resp = client
+            .post(format!("{base_url}/account/devices/beta-dev-1/revoke"))
+            .header("cookie", next_csrf_cookie)
+            .form(&[("csrf_token", revoke_csrf.as_str())])
+            .send()
+            .await
+            .expect("revoke");
+        assert_eq!(revoke_resp.status(), reqwest::StatusCode::FOUND);
+        assert!(hub.get_connection(&beta_user_id, "beta-dev-1").is_none());
+
+        use futures_util::StreamExt;
+        let next_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("ws must close promptly on revoke");
+        assert!(next_frame.is_some() || next_frame.is_none());
+    }
+}

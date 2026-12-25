@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use meldkin_protocol::envelope::WsMessage;
 use meldkin_protocol::jsonrpc::ERR_DEVICE_OFFLINE;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 pub type ConnectionKey = (String, String);
@@ -25,7 +25,7 @@ pub struct ClientConn {
     pub ws_tx: mpsc::Sender<WsMessage>,
     pub last_pong_ms: AtomicI64,
     pub last_activity_ms: AtomicI64,
-    pub disconnect_notify: Arc<Notify>,
+    pub disconnect_tx: watch::Sender<bool>,
     pub device_name: String,
 }
 
@@ -49,7 +49,11 @@ impl ClientConn {
     }
 
     pub fn trigger_disconnect(&self) {
-        self.disconnect_notify.notify_waiters();
+        let _ = self.disconnect_tx.send(true);
+    }
+
+    pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
+        self.disconnect_tx.subscribe()
     }
 }
 
@@ -84,13 +88,14 @@ impl RoutingHub {
     ) -> Result<(Uuid, Arc<ClientConn>, mpsc::Receiver<WsMessage>), &'static str> {
         let conn_id = Uuid::new_v4();
         let (ws_tx, ws_rx) = mpsc::channel(128);
+        let (disconnect_tx, _) = watch::channel(false);
         let now = now_unix_millis();
         let conn = Arc::new(ClientConn {
             conn_id,
             ws_tx,
             last_pong_ms: AtomicI64::new(now),
             last_activity_ms: AtomicI64::new(now),
-            disconnect_notify: Arc::new(Notify::new()),
+            disconnect_tx,
             device_name,
         });
 
@@ -360,11 +365,16 @@ mod tests {
             .try_register_connection("u1".to_owned(), "d2".to_owned(), "PC2".to_owned(), 1)
             .is_err());
 
-        let notified = conn1.disconnect_notify.notified();
+        let mut rx = conn1.subscribe_disconnect();
         assert!(hub.disconnect_device("u1", "d1"));
-        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
-            .await
-            .expect("disconnect_notify must fire immediately");
+        tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            if !*rx.borrow() {
+                let _ = rx.changed().await;
+            }
+        })
+        .await
+        .expect("disconnect watch must fire immediately");
+        assert!(*rx.borrow());
         assert!(hub.get_connection("u1", "d1").is_none());
     }
 }

@@ -1,5 +1,6 @@
 //! Meldkin Cloud Relay library: configuration, SQLite store, OAuth 2.1, and RAM routing hub.
 
+pub mod account;
 pub mod config;
 pub mod hub;
 pub mod oauth;
@@ -14,6 +15,10 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 
+use crate::account::{
+    get_account, get_beta_register, get_login, post_beta_register, post_create_device, post_login,
+    post_logout, post_revoke_device, AccountState,
+};
 use crate::config::RelayConfig;
 use crate::hub::mcp_http::mcp_http_handler;
 use crate::hub::rate_limit::RateLimiter;
@@ -33,11 +38,18 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         config: Arc::clone(&config),
         store: store.clone(),
     };
+    let rate_limiter = RateLimiter::new();
     let hub_state = HubAppState {
+        config: Arc::clone(&config),
+        store: store.clone(),
+        hub: hub.clone(),
+        rate_limiter: rate_limiter.clone(),
+    };
+    let account_state = AccountState {
         config,
         store,
         hub,
-        rate_limiter: RateLimiter::new(),
+        auth_limiter: rate_limiter,
     };
 
     let oauth_router = Router::new()
@@ -63,10 +75,26 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route("/mcp", post(mcp_http_handler))
         .with_state(hub_state);
 
+    let account_router = Router::new()
+        .route(
+            "/beta/register",
+            get(get_beta_register).post(post_beta_register),
+        )
+        .route("/account/login", get(get_login).post(post_login))
+        .route("/account/logout", post(post_logout))
+        .route("/account", get(get_account))
+        .route("/account/devices", post(post_create_device))
+        .route(
+            "/account/devices/{device_id}/revoke",
+            post(post_revoke_device),
+        )
+        .with_state(account_state);
+
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(oauth_router)
         .merge(hub_router)
+        .merge(account_router)
         .layer(middleware::from_fn(http_access_log))
 }
 
