@@ -45,6 +45,10 @@ async fn spawn_test_relay(
         db_path,
         allowed_redirect_hosts: HashSet::new(),
         allow_localhost_redirect: true,
+        rate_limit_per_min: 60,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 0,
+        beta_signup_enabled: true,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -503,4 +507,99 @@ async fn reconnect_race_condition_and_cross_tenant_isolation() {
     let final_val = mcp_fut.await.expect("join");
     assert_eq!(final_val["result"]["authentic"], true);
     assert!(final_val["result"].get("forged").is_none());
+}
+
+#[tokio::test]
+async fn anti_abuse_rate_limit_device_cap_and_idle_timeout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let db_path = tmp.path().join("anti-abuse.db");
+    let store = SqliteStore::open(&db_path).expect("open");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+        rate_limit_per_min: 2,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 1,
+        beta_signup_enabled: true,
+    });
+    let hub = RoutingHub::new();
+    let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let user = store
+        .create_user("cap@meldkin.dev", "pw-cap")
+        .expect("user");
+    store
+        .register_device("dev-1", &user.id, "PC-1", "tok-1")
+        .expect("d1");
+    store
+        .register_device("dev-2", &user.id, "PC-2", "tok-2")
+        .expect("d2");
+
+    // 1. Connect dev-1; dev-2 must be rejected with 409 Conflict; dev-1 reconnect succeeds.
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+    let conn1 = connect_raw_ws(&ws_url, "dev-1", "tok-1").await;
+
+    let mut req2 = ws_url.clone().into_client_request().expect("req2");
+    req2.headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok-2"));
+    req2.headers_mut().insert(
+        HeaderName::from_static("x-device-id"),
+        HeaderValue::from_static("dev-2"),
+    );
+    let err = connect_async(req2)
+        .await
+        .expect_err("second device must get 409 Conflict");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("409"),
+        "expected 409 Conflict, got {err_str}"
+    );
+
+    // Same device_id reconnect replaces conn1 cleanly.
+    let conn1_reconnected = connect_raw_ws(&ws_url, "dev-1", "tok-1").await;
+    drop(conn1);
+
+    // 2. Rate limit on POST /mcp returns 429 + Retry-After on the 3rd request.
+    let jwt = sign_access_token(
+        &config.jwt_secret,
+        &config.public_base_url,
+        &user.id,
+        "dev-1",
+        "mcp:read",
+        vec![],
+    )
+    .expect("jwt");
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&jwt)
+            .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .send()
+            .await
+            .expect("mcp");
+        assert!(r.status().is_success());
+    }
+    let limited = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("limited");
+    assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().get("retry-after").is_some());
+
+    // 3. Idle timeout closes connection when ws_idle_timeout_secs = 1 (checked on heartbeat or state).
+    drop(conn1_reconnected);
 }

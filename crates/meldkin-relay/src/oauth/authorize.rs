@@ -553,6 +553,10 @@ mod tests {
             db_path: tmp.path().join("relay.db"),
             allowed_redirect_hosts: HashSet::new(),
             allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
         });
         let app = Router::new()
             .route("/oauth/authorize", get(get_authorize))

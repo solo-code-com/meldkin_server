@@ -1,6 +1,6 @@
 //! In-memory `ActiveConnections` and `PendingRequests` with strict `(user_id, device_id, conn_id)` isolation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use meldkin_protocol::envelope::WsMessage;
 use meldkin_protocol::jsonrpc::ERR_DEVICE_OFFLINE;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use uuid::Uuid;
 
 pub type ConnectionKey = (String, String);
@@ -24,6 +24,8 @@ pub struct ClientConn {
     pub conn_id: Uuid,
     pub ws_tx: mpsc::Sender<WsMessage>,
     pub last_pong_ms: AtomicI64,
+    pub last_activity_ms: AtomicI64,
+    pub disconnect_notify: Arc<Notify>,
     pub device_name: String,
 }
 
@@ -35,6 +37,19 @@ impl ClientConn {
 
     pub fn last_pong_ms(&self) -> i64 {
         self.last_pong_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(now_unix_millis(), Ordering::Relaxed);
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn trigger_disconnect(&self) {
+        self.disconnect_notify.notify_waiters();
     }
 }
 
@@ -58,33 +73,81 @@ impl RoutingHub {
         Self::default()
     }
 
-    /// Registers a new WebSocket connection for `(user_id, device_id)`, replacing any
-    /// previous connection and failing any in-flight requests bound to the replaced `conn_id`.
+    /// Atomically registers a WebSocket connection while enforcing `max_active_devices_per_user`.
+    /// Reconnecting the same `(user_id, device_id)` replaces the old socket.
+    pub fn try_register_connection(
+        &self,
+        user_id: String,
+        device_id: String,
+        device_name: String,
+        max_active_devices_per_user: usize,
+    ) -> Result<(Uuid, Arc<ClientConn>, mpsc::Receiver<WsMessage>), &'static str> {
+        let conn_id = Uuid::new_v4();
+        let (ws_tx, ws_rx) = mpsc::channel(128);
+        let now = now_unix_millis();
+        let conn = Arc::new(ClientConn {
+            conn_id,
+            ws_tx,
+            last_pong_ms: AtomicI64::new(now),
+            last_activity_ms: AtomicI64::new(now),
+            disconnect_notify: Arc::new(Notify::new()),
+            device_name,
+        });
+
+        let old_conn = {
+            let mut guard = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            let key = (user_id.clone(), device_id);
+            if !guard.contains_key(&key) && max_active_devices_per_user > 0 {
+                let active_count = guard.keys().filter(|(u, _)| u == &user_id).count();
+                if active_count >= max_active_devices_per_user {
+                    return Err("active device limit reached");
+                }
+            }
+            guard.insert(key, Arc::clone(&conn))
+        };
+
+        if let Some(old) = old_conn {
+            old.trigger_disconnect();
+            self.fail_pending_for_conn(old.conn_id, "device reconnected with a new session");
+        }
+
+        Ok((conn_id, conn, ws_rx))
+    }
+
+    /// Registers a new WebSocket connection without device limit (convenience wrapper).
     pub fn register_connection(
         &self,
         user_id: String,
         device_id: String,
         device_name: String,
     ) -> (Uuid, Arc<ClientConn>, mpsc::Receiver<WsMessage>) {
-        let conn_id = Uuid::new_v4();
-        let (ws_tx, ws_rx) = mpsc::channel(128);
-        let conn = Arc::new(ClientConn {
-            conn_id,
-            ws_tx,
-            last_pong_ms: AtomicI64::new(now_unix_millis()),
-            device_name,
-        });
+        self.try_register_connection(user_id, device_id, device_name, 0)
+            .expect("unlimited registration cannot fail")
+    }
 
-        let old_conn = {
+    /// Lists device IDs currently online for `user_id`.
+    pub fn list_online_device_ids(&self, user_id: &str) -> HashSet<String> {
+        let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .keys()
+            .filter(|(u, _)| u == user_id)
+            .map(|(_, d)| d.clone())
+            .collect()
+    }
+
+    /// Forcefully disconnects an active device WebSocket and fails its in-flight requests.
+    pub fn disconnect_device(&self, user_id: &str, device_id: &str) -> bool {
+        let removed = {
             let mut guard = self.connections.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert((user_id, device_id), Arc::clone(&conn))
+            guard.remove(&(user_id.to_owned(), device_id.to_owned()))
         };
-
-        if let Some(old) = old_conn {
-            self.fail_pending_for_conn(old.conn_id, "device reconnected with a new session");
+        if let Some(conn) = removed {
+            conn.trigger_disconnect();
+            self.fail_pending_for_conn(conn.conn_id, "device revoked");
+            true
+        } else {
+            false
         }
-
-        (conn_id, conn, ws_rx)
     }
 
     /// Removes the connection entry ONLY if `entry.conn_id == closing_conn_id`,
@@ -285,5 +348,23 @@ mod tests {
             Ok(json!({ "ok": true }))
         ));
         assert_eq!(rx.try_recv().expect("received").expect("ok")["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn device_cap_and_disconnect_notify_work() {
+        let hub = RoutingHub::new();
+        let (_c1, conn1, _rx1) = hub
+            .try_register_connection("u1".to_owned(), "d1".to_owned(), "PC1".to_owned(), 1)
+            .expect("d1 allowed");
+        assert!(hub
+            .try_register_connection("u1".to_owned(), "d2".to_owned(), "PC2".to_owned(), 1)
+            .is_err());
+
+        let notified = conn1.disconnect_notify.notified();
+        assert!(hub.disconnect_device("u1", "d1"));
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("disconnect_notify must fire immediately");
+        assert!(hub.get_connection("u1", "d1").is_none());
     }
 }

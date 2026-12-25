@@ -165,6 +165,10 @@ mod tests {
             db_path,
             allowed_redirect_hosts: allowed,
             allow_localhost_redirect: allow_localhost,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
         });
         OAuthState { config: cfg, store }
     }
@@ -227,6 +231,10 @@ mod tests {
             db_path: std::path::PathBuf::from("test.db"),
             allowed_redirect_hosts: wildcard_allowed,
             allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
         };
         assert!(
             validate_redirect_uri("https://vertexaisearch.cloud.google.com/oauth/cb", &cfg).is_ok()

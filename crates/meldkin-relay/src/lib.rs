@@ -16,6 +16,7 @@ use axum::Router;
 
 use crate::config::RelayConfig;
 use crate::hub::mcp_http::mcp_http_handler;
+use crate::hub::rate_limit::RateLimiter;
 use crate::hub::state::RoutingHub;
 use crate::hub::ws::ws_client_handler;
 use crate::hub::HubAppState;
@@ -32,7 +33,12 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         config: Arc::clone(&config),
         store: store.clone(),
     };
-    let hub_state = HubAppState { config, store, hub };
+    let hub_state = HubAppState {
+        config,
+        store,
+        hub,
+        rate_limiter: RateLimiter::new(),
+    };
 
     let oauth_router = Router::new()
         .route(

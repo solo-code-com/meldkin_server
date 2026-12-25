@@ -9,8 +9,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use meldkin_protocol::envelope::WsMessage;
+use meldkin_protocol::jsonrpc::{ERR_DEVICE_OFFLINE, ERR_GATEWAY_TIMEOUT};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
-use crate::hub::state::now_unix_millis;
+use crate::hub::state::{now_unix_millis, ClientConn};
 use crate::hub::HubAppState;
 
 const HEARTBEAT_INTERVAL_SECS: u64 = 20;
@@ -40,8 +43,29 @@ pub async fn ws_client_handler(
         return (StatusCode::UNAUTHORIZED, "invalid device credentials").into_response();
     };
 
+    let Ok((conn_id, conn, out_rx)) = state.hub.try_register_connection(
+        device.user_id.clone(),
+        device.id.clone(),
+        device.name,
+        state.config.max_active_devices_per_user,
+    ) else {
+        return (
+            StatusCode::CONFLICT,
+            "Free tier allows 1 active device at a time. Disconnect or revoke your other device first.",
+        )
+            .into_response();
+    };
+
     ws.on_upgrade(move |socket| {
-        handle_ws_socket(socket, state, device.user_id, device.id, device.name)
+        handle_ws_socket(
+            socket,
+            state,
+            device.user_id,
+            device.id,
+            conn_id,
+            conn,
+            out_rx,
+        )
     })
 }
 
@@ -60,12 +84,10 @@ async fn handle_ws_socket(
     state: HubAppState,
     user_id: String,
     device_id: String,
-    device_name: String,
+    conn_id: Uuid,
+    conn: std::sync::Arc<ClientConn>,
+    mut out_rx: mpsc::Receiver<WsMessage>,
 ) {
-    let (conn_id, conn, mut out_rx) =
-        state
-            .hub
-            .register_connection(user_id.clone(), device_id.clone(), device_name);
     tracing::info!(%conn_id, user_id = %user_id, device_id = %device_id, "device WebSocket connected");
 
     let (mut ws_sink, mut ws_stream) = socket.split();
@@ -83,13 +105,31 @@ async fn handle_ws_socket(
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     ping_interval.tick().await;
+    let idle_timeout_ms = (state.config.ws_idle_timeout_secs as i64).saturating_mul(1_000);
 
     loop {
         tokio::select! {
+            _ = conn.disconnect_notify.notified() => {
+                let _ = conn.ws_tx.try_send(WsMessage::Error {
+                    relay_req_id: None,
+                    code: ERR_DEVICE_OFFLINE,
+                    message: "device session closed by relay".to_owned(),
+                });
+                break;
+            }
             _ = ping_interval.tick() => {
                 let now = now_unix_millis();
                 if now - conn.last_pong_ms() > HEARTBEAT_TIMEOUT_MS {
                     tracing::warn!(%conn_id, "device heartbeat timed out; closing WebSocket");
+                    break;
+                }
+                if idle_timeout_ms > 0 && now - conn.last_activity_ms() > idle_timeout_ms {
+                    tracing::info!(%conn_id, "device WebSocket idle timeout exceeded; closing");
+                    let _ = conn.ws_tx.try_send(WsMessage::Error {
+                        relay_req_id: None,
+                        code: ERR_GATEWAY_TIMEOUT,
+                        message: "WebSocket idle timeout exceeded".to_owned(),
+                    });
                     break;
                 }
                 if conn.ws_tx.send(WsMessage::Ping { ts: now }).await.is_err() {
@@ -106,6 +146,7 @@ async fn handle_ws_socket(
                                 }
                                 WsMessage::McpResponse { relay_req_id, payload } => {
                                     conn.touch_pong();
+                                    conn.touch_activity();
                                     state.hub.resolve_pending_if_matches(
                                         relay_req_id,
                                         &user_id,
@@ -120,6 +161,7 @@ async fn handle_ws_socket(
                                     message,
                                 } => {
                                     conn.touch_pong();
+                                    conn.touch_activity();
                                     state.hub.resolve_pending_if_matches(
                                         req_id,
                                         &user_id,

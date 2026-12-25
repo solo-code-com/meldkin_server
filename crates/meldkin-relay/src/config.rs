@@ -21,6 +21,13 @@ pub const DEFAULT_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "console.anthropic.com",
 ];
 
+/// Default per-user MCP requests per minute (`0` disables rate limiting).
+pub const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 60;
+/// Default maximum concurrent online devices per user (`0` = unlimited).
+pub const DEFAULT_MAX_ACTIVE_DEVICES_PER_USER: usize = 1;
+/// Default WebSocket idle timeout in seconds (`0` disables idle timeout).
+pub const DEFAULT_WS_IDLE_TIMEOUT_SECS: u64 = 0;
+
 /// Runtime configuration loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -30,6 +37,10 @@ pub struct RelayConfig {
     pub db_path: PathBuf,
     pub allowed_redirect_hosts: HashSet<String>,
     pub allow_localhost_redirect: bool,
+    pub rate_limit_per_min: u32,
+    pub max_active_devices_per_user: usize,
+    pub ws_idle_timeout_secs: u64,
+    pub beta_signup_enabled: bool,
 }
 
 impl RelayConfig {
@@ -76,6 +87,26 @@ impl RelayConfig {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
 
+        let rate_limit_per_min = std::env::var("MELDKIN_RATE_LIMIT_PER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_RATE_LIMIT_PER_MIN);
+
+        let max_active_devices_per_user = std::env::var("MELDKIN_MAX_ACTIVE_DEVICES_PER_USER")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DEVICES_PER_USER);
+
+        let ws_idle_timeout_secs = std::env::var("MELDKIN_WS_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT_SECS);
+
+        let beta_signup_enabled = std::env::var("MELDKIN_BETA_SIGNUP_ENABLED")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+
         Ok(Self {
             bind_addr,
             public_base_url,
@@ -83,6 +114,10 @@ impl RelayConfig {
             db_path,
             allowed_redirect_hosts,
             allow_localhost_redirect,
+            rate_limit_per_min,
+            max_active_devices_per_user,
+            ws_idle_timeout_secs,
+            beta_signup_enabled,
         })
     }
 }
@@ -109,6 +144,13 @@ mod tests {
         assert!(cfg.allowed_redirect_hosts.contains("claude.ai"));
         assert!(cfg.allowed_redirect_hosts.contains("chatgpt.com"));
         assert!(!cfg.allow_localhost_redirect);
+        assert_eq!(cfg.rate_limit_per_min, DEFAULT_RATE_LIMIT_PER_MIN);
+        assert_eq!(
+            cfg.max_active_devices_per_user,
+            DEFAULT_MAX_ACTIVE_DEVICES_PER_USER
+        );
+        assert_eq!(cfg.ws_idle_timeout_secs, DEFAULT_WS_IDLE_TIMEOUT_SECS);
+        assert!(cfg.beta_signup_enabled);
 
         match prev_secret {
             Some(v) => std::env::set_var("MELDKIN_JWT_SECRET", v),

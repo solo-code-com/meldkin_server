@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -65,6 +65,24 @@ pub async fn mcp_http_handler(
         )
             .into_response();
     }
+    if let Err(retry_after) = state
+        .rate_limiter
+        .check_and_record(&claims.sub, state.config.rate_limit_per_min)
+    {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(ERR_INTERNAL_ERROR, "rate limit exceeded"),
+            )),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
     let is_notification = payload.get("id").is_none();
 
     let Some(conn) = state.hub.get_connection(&claims.sub, &claims.dev) else {
@@ -111,7 +129,9 @@ pub async fn mcp_http_handler(
     };
 
     match conn.ws_tx.try_send(ws_req) {
-        Ok(()) => {}
+        Ok(()) => {
+            conn.touch_activity();
+        }
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
             state.hub.remove_pending(relay_req_id);
             return (
