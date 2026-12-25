@@ -151,17 +151,13 @@ pub async fn git_audit(
         .take()
         .ok_or_else(|| ToolError::CommandFailed("missing git stderr pipe".to_owned()))?;
 
-    let mut stdout_limited = stdout_pipe.take(MAX_GIT_OUTPUT_BYTES as u64 + 1);
-    let mut stderr_limited = stderr_pipe.take(MAX_GIT_STDERR_BYTES as u64);
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
     let (out_res, err_res, status_res) = tokio::join!(
-        stdout_limited.read_to_end(&mut stdout_buf),
-        stderr_limited.read_to_end(&mut stderr_buf),
+        read_bounded_pipe(stdout_pipe, MAX_GIT_OUTPUT_BYTES),
+        read_bounded_pipe(stderr_pipe, MAX_GIT_STDERR_BYTES),
         child.wait(),
     );
-    out_res?;
-    err_res?;
+    let (stdout_buf, truncated) = out_res?;
+    let (stderr_buf, _) = err_res?;
     let status = status_res?;
 
     if !status.success() {
@@ -173,10 +169,6 @@ pub async fn git_audit(
         )));
     }
 
-    let truncated = stdout_buf.len() > MAX_GIT_OUTPUT_BYTES;
-    if truncated {
-        stdout_buf.truncate(MAX_GIT_OUTPUT_BYTES);
-    }
     let mut stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
     if truncated {
         stdout.push_str("\n... [TRUNCATED: git output exceeded 256 KB limit]");
@@ -186,6 +178,35 @@ pub async fn git_audit(
         "mode": mode.as_str(),
         "output": stdout,
     }))
+}
+
+/// Drains `reader` completely to prevent child pipe deadlocks while retaining at most `cap` bytes.
+async fn read_bounded_pipe<R>(mut reader: R, cap: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8192];
+
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let remaining = cap - kept.len();
+            let take = remaining.min(n);
+            kept.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+
+    Ok((kept, truncated))
 }
 
 #[cfg(test)]
@@ -298,5 +319,18 @@ mod tests {
             .as_str()
             .expect("output")
             .contains("README.md"));
+
+        // Write a >300 KB tracked modification to confirm bounded pipe drains without deadlock.
+        let large_body = "line_of_data_0123456789abcdef\n".repeat(12_000);
+        fs::write(dir.path().join("README.md"), large_body).expect("write large README");
+        let large_diff = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            git_audit(&guard, "repo", GitAuditMode::Diff, None, None, None),
+        )
+        .await
+        .expect("must not deadlock on large diff")
+        .expect("large diff ok");
+        let out_str = large_diff["output"].as_str().expect("output");
+        assert!(out_str.contains("TRUNCATED: git output exceeded 256 KB limit"));
     }
 }
