@@ -41,3 +41,8 @@ grep-searcher = "0.1"
 grep-regex = "0.1"
 tracing = "0.1"
 tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
