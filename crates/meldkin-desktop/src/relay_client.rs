@@ -1,6 +1,6 @@
 //! Outbound WebSocket client connecting `meldkin-desktop` to `meldkin-relay`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,6 +24,15 @@ pub const MIN_BACKOFF_MS: u64 = 1_000;
 pub const MAX_BACKOFF_MS: u64 = 60_000;
 /// Minimum uptime before a connection is considered stable and resets backoff.
 pub const STABLE_CONNECTION_SECS: u64 = 5;
+
+static RUSTLS_INIT: OnceLock<()> = OnceLock::new();
+
+fn ensure_rustls_provider() {
+    RUSTLS_INIT.get_or_init(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 /// Current lifecycle state of the outbound relay connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -84,6 +93,8 @@ pub async fn run(
     state_tx: watch::Sender<RelayConnectionState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    ensure_rustls_provider();
+
     let mut kill_rx = kill_switch.subscribe();
     let mut config_rx = store.subscribe_config();
     let mut status_rx = store.subscribe_status();
