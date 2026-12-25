@@ -4,6 +4,7 @@ pub mod fs_tools;
 pub mod git_tool;
 pub mod inbox_tool;
 pub mod search_tools;
+pub mod skill_tools;
 
 use thiserror::Error;
 
