@@ -17,22 +17,22 @@ const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_GIT_STDERR_BYTES: usize = 16 * 1024;
 
 const SENSITIVE_DIFF_EXCLUDES: &[&str] = &[
-    ".",
-    ":(exclude).env",
-    ":(exclude).env.*",
-    ":(exclude)*.pem",
-    ":(exclude)*.key",
-    ":(exclude)id_rsa*",
-    ":(exclude)id_ed25519*",
-    ":(exclude)id_ecdsa*",
-    ":(exclude)id_dsa*",
-    ":(exclude)credentials.json",
-    ":(exclude)secrets.*",
-    ":(exclude)*.p12",
-    ":(exclude)*.pfx",
-    ":(exclude).npmrc",
-    ":(exclude).netrc",
-    ":(exclude).pypirc",
+    ":(glob,exclude)**/.env",
+    ":(glob,exclude)**/.env.*",
+    ":(glob,exclude)**/*.pem",
+    ":(glob,exclude)**/*.key",
+    ":(glob,exclude)**/id_rsa*",
+    ":(glob,exclude)**/id_ed25519*",
+    ":(glob,exclude)**/id_ecdsa*",
+    ":(glob,exclude)**/id_dsa*",
+    ":(glob,exclude)**/credentials.json",
+    ":(glob,exclude)**/secrets.*",
+    ":(glob,exclude)**/*.p12",
+    ":(glob,exclude)**/*.pfx",
+    ":(glob,exclude)**/.npmrc",
+    ":(glob,exclude)**/.netrc",
+    ":(glob,exclude)**/.pypirc",
+    ":(glob,exclude)**/.ssh/**",
 ];
 
 /// Whitelisted read-only git inspection modes.
@@ -112,8 +112,14 @@ pub fn build_git_args(
         }
         args.push("--".to_owned());
         args.push(trimmed.to_owned());
+        if matches!(mode, GitAuditMode::Diff | GitAuditMode::DiffStat) {
+            for pat in SENSITIVE_DIFF_EXCLUDES {
+                args.push((*pat).to_owned());
+            }
+        }
     } else if matches!(mode, GitAuditMode::Diff | GitAuditMode::DiffStat) {
         args.push("--".to_owned());
+        args.push(".".to_owned());
         for pat in SENSITIVE_DIFF_EXCLUDES {
             args.push((*pat).to_owned());
         }
@@ -234,7 +240,12 @@ mod tests {
         let diff = build_git_args(GitAuditMode::Diff, None, None).expect("diff args");
         assert!(diff.contains(&"--no-ext-diff".to_owned()));
         assert!(diff.contains(&"--no-textconv".to_owned()));
-        assert!(diff.contains(&":(exclude).env".to_owned()));
+        assert!(diff.contains(&":(glob,exclude)**/.env".to_owned()));
+
+        let targeted_diff =
+            build_git_args(GitAuditMode::Diff, None, Some("src")).expect("targeted diff");
+        assert!(targeted_diff.contains(&"src".to_owned()));
+        assert!(targeted_diff.contains(&":(glob,exclude)**/.env".to_owned()));
 
         let diff_stat = build_git_args(GitAuditMode::DiffStat, None, None).expect("diff_stat args");
         assert!(diff_stat.contains(&"--stat".to_owned()));
@@ -332,5 +343,48 @@ mod tests {
         .expect("large diff ok");
         let out_str = large_diff["output"].as_str().expect("output");
         assert!(out_str.contains("TRUNCATED: git output exceeded 256 KB limit"));
+    }
+
+    #[tokio::test]
+    async fn git_audit_excludes_secrets_when_directory_target_is_provided() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).expect("src_dir");
+        fs::write(src_dir.join("app.rs"), "fn main() {}\n").expect("app.rs");
+        fs::write(src_dir.join(".env"), "DB_PASS=old_secret\n").expect("env");
+        fs::write(src_dir.join("private.pem"), "PEM_OLD\n").expect("pem");
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "Meldkin"],
+            vec!["config", "user.email", "test@meldkin.dev"],
+            vec!["add", "."],
+            vec!["commit", "-m", "initial"],
+        ] {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .expect("git init");
+            assert!(status.success());
+        }
+
+        fs::write(src_dir.join("app.rs"), "fn main() { println!(\"ok\"); }\n").expect("edit app");
+        fs::write(src_dir.join(".env"), "DB_PASS=new_leaked_secret\n").expect("edit env");
+        fs::write(src_dir.join("private.pem"), "PEM_NEW_LEAK\n").expect("edit pem");
+
+        let guard = PathGuard::new(vec![RootEntry {
+            id: "repo".to_owned(),
+            path: dir.path().to_path_buf(),
+        }])
+        .expect("guard");
+
+        let diff = git_audit(&guard, "repo", GitAuditMode::Diff, None, Some("src"), None)
+            .await
+            .expect("diff src");
+        let out = diff["output"].as_str().expect("output");
+        assert!(out.contains("src/app.rs"));
+        assert!(!out.contains("new_leaked_secret"));
+        assert!(!out.contains("PEM_NEW_LEAK"));
     }
 }
