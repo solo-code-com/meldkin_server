@@ -1,0 +1,453 @@
+//! End-to-end integration tests running `meldkin-relay` + `meldkin-desktop` on localhost.
+
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use meldkin_desktop::config::{ConfigUpdate, StateStore};
+use meldkin_desktop::paths::AppPaths;
+use meldkin_desktop::relay_client::{run as run_relay_client, KillSwitch, RelayConnectionState};
+use meldkin_desktop::tools::ToolDispatcher;
+use meldkin_protocol::envelope::WsMessage;
+use meldkin_protocol::jsonrpc::ERR_DEVICE_OFFLINE;
+use meldkin_relay::build_router;
+use meldkin_relay::config::RelayConfig;
+use meldkin_relay::hub::state::RoutingHub;
+use meldkin_relay::oauth::token::sign_access_token;
+use meldkin_relay::store::sqlite::SqliteStore;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
+
+async fn spawn_test_relay(
+    tmp_dir: &std::path::Path,
+) -> (String, Arc<RelayConfig>, SqliteStore, RoutingHub) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let db_path = tmp_dir.join("relay-e2e.db");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+    });
+    let hub = RoutingHub::new();
+    let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (base_url, config, store, hub)
+}
+
+#[tokio::test]
+async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (base_url, _cfg, store, _hub) = spawn_test_relay(tmp.path()).await;
+
+    // Seed user + device in Relay SQLite store.
+    let user = store
+        .create_user("e2e@meldkin.dev", "pass-e2e-12345")
+        .expect("create user");
+
+    // Prepare real meldkin-desktop state + workspace root.
+    let ws_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_dir).expect("ws_dir");
+    fs::write(
+        ws_dir.join("hello.txt"),
+        "Hello from local Meldkin workspace!",
+    )
+    .expect("hello.txt");
+
+    let desktop_paths = AppPaths::from_data_dir(tmp.path().join("desktop-data"));
+    let desktop_store = StateStore::load_or_init(desktop_paths).expect("desktop store");
+    let device_id = desktop_store.config_snapshot().device_id;
+    let raw_device_token = uuid::Uuid::new_v4().to_string();
+    store
+        .register_device(&device_id, &user.id, "E2E-PC", &raw_device_token)
+        .expect("register device");
+
+    desktop_store
+        .add_root("ws".to_owned(), ws_dir)
+        .expect("add root");
+
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+    desktop_store
+        .update_config(ConfigUpdate {
+            relay_url: Some(ws_url),
+            device_token: Some(raw_device_token),
+            ..Default::default()
+        })
+        .expect("update desktop config");
+
+    let http_no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest");
+
+    // 1. Unauthenticated POST /mcp must return 401 with RFC 9728 WWW-Authenticate header.
+    let unauth_resp = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("unauth post");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let www_auth = unauth_resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header")
+        .to_str()
+        .expect("str");
+    assert_eq!(
+        www_auth,
+        format!("Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\"")
+    );
+
+    // 2. Check RFC 9728 protected resource metadata endpoints.
+    for meta_path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let meta: Value = http_no_redirect
+            .get(format!("{base_url}{meta_path}"))
+            .send()
+            .await
+            .expect("meta")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(meta["resource"], format!("{base_url}/mcp"));
+    }
+
+    // 3. Dynamic Client Registration (DCR).
+    let redirect_uri = "http://127.0.0.1:9999/cb";
+    let dcr_resp: Value = http_no_redirect
+        .post(format!("{base_url}/oauth/register"))
+        .json(&json!({
+            "client_name": "E2E Web AI",
+            "redirect_uris": [redirect_uri]
+        }))
+        .send()
+        .await
+        .expect("dcr")
+        .json()
+        .await
+        .expect("dcr json");
+    let client_id = dcr_resp["client_id"]
+        .as_str()
+        .expect("client_id")
+        .to_owned();
+
+    // 4. OAuth Authorize with PKCE S256.
+    let code_verifier = "e2e-pkce-verifier-string-with-sufficient-entropy-12345";
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+    let auth_resp = http_no_redirect
+        .post(format!("{base_url}/oauth/authorize"))
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", "xyz-state"),
+            ("code_challenge", code_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("email", "e2e@meldkin.dev"),
+            ("password", "pass-e2e-12345"),
+            ("device_id", device_id.as_str()),
+            ("allowed_roots", "ws"),
+        ])
+        .send()
+        .await
+        .expect("authorize");
+    assert_eq!(auth_resp.status(), reqwest::StatusCode::FOUND);
+    let location = auth_resp
+        .headers()
+        .get("location")
+        .expect("location")
+        .to_str()
+        .expect("str");
+    let loc_url = Url::parse(location).expect("parse location");
+    let auth_code = loc_url
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("auth code");
+
+    // 5. Exchange code -> JWT + refresh_token, then test refresh_token rotation.
+    let token_resp: Value = http_no_redirect
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", auth_code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", code_verifier),
+        ])
+        .send()
+        .await
+        .expect("token")
+        .json()
+        .await
+        .expect("token json");
+    let refresh_token = token_resp["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_owned();
+
+    let refreshed: Value = http_no_redirect
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .expect("refresh")
+        .json()
+        .await
+        .expect("refresh json");
+    let jwt = refreshed["access_token"].as_str().expect("jwt").to_owned();
+
+    // 6. Verify fail-fast DEVICE_OFFLINE (< 50ms) before desktop connects.
+    let started_offline = Instant::now();
+    let offline_resp: Value = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("offline mcp")
+        .json()
+        .await
+        .expect("offline json");
+    assert!(started_offline.elapsed() < Duration::from_millis(50));
+    assert_eq!(offline_resp["error"]["code"], ERR_DEVICE_OFFLINE);
+
+    // 7. Start real meldkin-desktop outbound WebSocket client and wait for Online.
+    let dispatcher = ToolDispatcher::new(desktop_store.tool_context());
+    let kill_switch = KillSwitch::new(false);
+    let (state_tx, mut state_rx) = watch::channel(RelayConnectionState::Offline);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let desktop_task = tokio::spawn(run_relay_client(
+        Arc::clone(&desktop_store),
+        dispatcher,
+        kill_switch.clone(),
+        state_tx,
+        shutdown_rx,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *state_rx.borrow() != RelayConnectionState::Online {
+            state_rx.changed().await.expect("state changed");
+        }
+    })
+    .await
+    .expect("desktop comes online");
+
+    // 8. MCP notification must return 202 Accepted with empty body.
+    let notif_resp = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .expect("notif");
+    assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(notif_resp.bytes().await.expect("bytes").is_empty());
+
+    // 9. Call tools/list and read_file over real WebSocket -> desktop -> local disk.
+    let list_resp: Value = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("tools/list")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        list_resp["result"]["tools"].as_array().expect("arr").len(),
+        12
+    );
+
+    let read_resp: Value = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "root": "ws", "path": "hello.txt" }
+            }
+        }))
+        .send()
+        .await
+        .expect("read_file")
+        .json()
+        .await
+        .expect("json");
+    let text = read_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content text");
+    assert!(text.contains("Hello from local Meldkin workspace!"));
+
+    // 10. Activate Kill Switch -> desktop disconnects -> DEVICE_OFFLINE < 50ms.
+    kill_switch.set_killed(true);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *state_rx.borrow() != RelayConnectionState::Killed {
+            state_rx.changed().await.expect("killed");
+        }
+    })
+    .await
+    .expect("desktop killed");
+
+    // Allow the server reader task a brief moment to process Close frame.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started_killed = Instant::now();
+    let killed_resp: Value = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("killed mcp")
+        .json()
+        .await
+        .expect("json");
+    assert!(started_killed.elapsed() < Duration::from_millis(50));
+    assert_eq!(killed_resp["error"]["code"], ERR_DEVICE_OFFLINE);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), desktop_task).await;
+}
+
+async fn connect_raw_ws(
+    ws_url: &str,
+    device_id: &str,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = ws_url.into_client_request().expect("req");
+    req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("auth"),
+    );
+    req.headers_mut().insert(
+        HeaderName::from_static("x-device-id"),
+        HeaderValue::from_str(device_id).expect("dev"),
+    );
+    let (stream, _) = connect_async(req).await.expect("ws connect");
+    stream
+}
+
+#[tokio::test]
+async fn reconnect_race_condition_and_cross_tenant_isolation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (base_url, cfg, store, _hub) = spawn_test_relay(tmp.path()).await;
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+
+    let user_a = store.create_user("a@meldkin.dev", "pw-a").expect("user a");
+    let user_b = store.create_user("b@meldkin.dev", "pw-b").expect("user b");
+    store
+        .register_device("dev-a", &user_a.id, "A-PC", "tok-a")
+        .expect("dev a");
+    store
+        .register_device("dev-b", &user_b.id, "B-PC", "tok-b")
+        .expect("dev b");
+
+    // Connect conn1 for User A, then quickly reconnect conn2, then close conn1.
+    let conn1 = connect_raw_ws(&ws_url, "dev-a", "tok-a").await;
+    let mut conn2 = connect_raw_ws(&ws_url, "dev-a", "tok-a").await;
+    drop(conn1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Connect User B socket to attempt cross-tenant injection.
+    let mut conn_b = connect_raw_ws(&ws_url, "dev-b", "tok-b").await;
+
+    let jwt_a = sign_access_token(
+        &cfg.jwt_secret,
+        &cfg.public_base_url,
+        &user_a.id,
+        "dev-a",
+        "mcp:read",
+        vec![],
+    )
+    .expect("jwt a");
+
+    let client = reqwest::Client::new();
+    let base_clone = base_url.clone();
+    let jwt_clone = jwt_a.clone();
+    let mcp_fut = tokio::spawn(async move {
+        client
+            .post(format!("{base_clone}/mcp"))
+            .bearer_auth(jwt_clone)
+            .json(&json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/list" }))
+            .send()
+            .await
+            .expect("mcp")
+            .json::<Value>()
+            .await
+            .expect("json")
+    });
+
+    // conn2 (User A's newer connection) receives the McpRequest.
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn2.next())
+        .await
+        .expect("timeout")
+        .expect("some")
+        .expect("ok");
+    let WsMessage::McpRequest { relay_req_id, .. } =
+        serde_json::from_str(frame.to_text().expect("text")).expect("parse")
+    else {
+        panic!("expected McpRequest on conn2");
+    };
+
+    // User B tries to inject a forged McpResponse for User A's relay_req_id.
+    let forged = WsMessage::McpResponse {
+        relay_req_id,
+        payload: json!({ "jsonrpc": "2.0", "id": 77, "result": { "forged": true } }),
+    };
+    conn_b
+        .send(Message::Text(
+            serde_json::to_string(&forged).expect("ser").into(),
+        ))
+        .await
+        .expect("send forged");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Now User A's conn2 sends the legitimate response.
+    let real_resp = WsMessage::McpResponse {
+        relay_req_id,
+        payload: json!({ "jsonrpc": "2.0", "id": 77, "result": { "authentic": true } }),
+    };
+    conn2
+        .send(Message::Text(
+            serde_json::to_string(&real_resp).expect("ser").into(),
+        ))
+        .await
+        .expect("send real");
+
+    let final_val = mcp_fut.await.expect("join");
+    assert_eq!(final_val["result"]["authentic"], true);
+    assert!(final_val["result"].get("forged").is_none());
+}
