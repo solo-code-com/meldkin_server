@@ -10,9 +10,11 @@ pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://mcp.meldkin.com";
 /// Default SQLite database path.
 pub const DEFAULT_DB_PATH: &str = "meldkin-relay.db";
 
-/// Default official AI web platform OAuth callback hosts.
+/// Default official AI web platform OAuth callback hosts (supports `*.domain` suffix).
 pub const DEFAULT_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "gemini.google.com",
+    "*.google.com",
+    "*.googleusercontent.com",
     "chat.openai.com",
     "chatgpt.com",
     "claude.ai",

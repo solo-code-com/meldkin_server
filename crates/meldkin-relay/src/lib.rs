@@ -6,7 +6,11 @@ pub mod oauth;
 pub mod store;
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -57,4 +61,16 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route("/healthz", get(|| async { "ok" }))
         .merge(oauth_router)
         .merge(hub_router)
+        .layer(middleware::from_fn(http_access_log))
+}
+
+async fn http_access_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(%method, path = %path, status, latency_ms, "http request");
+    resp
 }

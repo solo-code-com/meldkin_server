@@ -50,17 +50,35 @@ pub fn validate_redirect_uri(raw_uri: &str, config: &RelayConfig) -> Result<(), 
             if is_loopback && config.allow_localhost_redirect {
                 return Ok(());
             }
-            if config.allowed_redirect_hosts.contains(&host_lower) {
+            if is_host_allowed(&host_lower, &config.allowed_redirect_hosts) {
                 Ok(())
             } else {
+                tracing::warn!(host = %host_lower, "DCR rejected disallowed redirect_uri host");
                 Err(format!(
                     "redirect_uri host '{host_lower}' is not in the allowed whitelist"
                 ))
             }
         }
         "http" if is_loopback && config.allow_localhost_redirect => Ok(()),
-        other => Err(format!("disallowed redirect_uri scheme '{other}'")),
+        other => {
+            tracing::warn!(scheme = %other, host = %host_lower, "DCR rejected disallowed redirect_uri scheme");
+            Err(format!("disallowed redirect_uri scheme '{other}'"))
+        }
     }
+}
+
+fn is_host_allowed(host_lower: &str, allowed: &std::collections::HashSet<String>) -> bool {
+    if allowed.contains(host_lower) {
+        return true;
+    }
+    for pattern in allowed {
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            if host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `POST /oauth/register` handler.
@@ -199,5 +217,22 @@ mod tests {
             app.oneshot(ok_req).await.expect("resp").status(),
             StatusCode::CREATED
         );
+
+        let mut wildcard_allowed = HashSet::new();
+        wildcard_allowed.insert("*.google.com".to_owned());
+        let mut cfg = RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "https://mcp.meldkin.com".to_owned(),
+            jwt_secret: "test".to_owned(),
+            db_path: std::path::PathBuf::from("test.db"),
+            allowed_redirect_hosts: wildcard_allowed,
+            allow_localhost_redirect: false,
+        };
+        assert!(
+            validate_redirect_uri("https://vertexaisearch.cloud.google.com/oauth/cb", &cfg).is_ok()
+        );
+        assert!(validate_redirect_uri("https://google.com.evil.example/cb", &cfg).is_err());
+        cfg.allow_localhost_redirect = true;
+        assert!(validate_redirect_uri("http://127.0.0.1:8080/cb", &cfg).is_ok());
     }
 }
