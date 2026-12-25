@@ -1,0 +1,245 @@
+//! Safe read-only `git_audit` tool with flag-injection protection.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::security::path_guard::{is_sensitive_relative_path, PathGuard};
+use crate::tools::ToolError;
+
+const DEFAULT_LOG_LIMIT: u32 = 20;
+const MAX_LOG_LIMIT: u32 = 100;
+
+/// Whitelisted read-only git inspection modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAuditMode {
+    Status,
+    Log,
+    Diff,
+    DiffStat,
+}
+
+impl GitAuditMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Log => "log",
+            Self::Diff => "diff",
+            Self::DiffStat => "diff_stat",
+        }
+    }
+}
+
+/// Builds safe, flag-injection-resistant `git` CLI arguments.
+pub fn build_git_args(
+    mode: GitAuditMode,
+    limit: Option<u32>,
+    target: Option<&str>,
+) -> Result<Vec<String>, ToolError> {
+    let mut args = vec![
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        "-c".to_owned(),
+        "core.quotepath=false".to_owned(),
+        "-c".to_owned(),
+        "core.pager=cat".to_owned(),
+        "--no-pager".to_owned(),
+    ];
+
+    match mode {
+        GitAuditMode::Status => {
+            args.push("status".to_owned());
+            args.push("--porcelain=v1".to_owned());
+            args.push("-b".to_owned());
+        }
+        GitAuditMode::Log => {
+            let n = limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
+            args.push("log".to_owned());
+            args.push("--oneline".to_owned());
+            args.push("-n".to_owned());
+            args.push(n.to_string());
+        }
+        GitAuditMode::Diff => {
+            args.push("diff".to_owned());
+            args.push("--no-ext-diff".to_owned());
+            args.push("--no-textconv".to_owned());
+        }
+        GitAuditMode::DiffStat => {
+            args.push("diff".to_owned());
+            args.push("--no-ext-diff".to_owned());
+            args.push("--no-textconv".to_owned());
+            args.push("--stat".to_owned());
+        }
+    }
+
+    if let Some(raw_target) = target {
+        let trimmed = raw_target.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-') || trimmed.contains('\0') {
+                return Err(ToolError::InvalidParams(
+                    "git target must not start with '-' or contain null bytes".to_owned(),
+                ));
+            }
+            if is_sensitive_relative_path(Path::new(trimmed)) {
+                return Err(ToolError::InvalidParams(format!(
+                    "git target '{trimmed}' refers to a sensitive path"
+                )));
+            }
+            args.push("--".to_owned());
+            args.push(trimmed.to_owned());
+        }
+    }
+
+    Ok(args)
+}
+
+/// Executes `git_audit` in the resolved workspace root.
+pub async fn git_audit(
+    guard: &PathGuard,
+    root: &str,
+    mode: GitAuditMode,
+    limit: Option<u32>,
+    target: Option<&str>,
+    allowed_roots: Option<&[String]>,
+) -> Result<Value, ToolError> {
+    let root_entry = guard.resolve_root(root, allowed_roots)?;
+    let args = build_git_args(mode, limit, target)?;
+
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(&root_entry.path)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(ToolError::CommandFailed(format!(
+            "git {} failed: {}",
+            mode.as_str(),
+            stderr
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(json!({
+        "root": root,
+        "mode": mode.as_str(),
+        "output": stdout,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::path_guard::RootEntry;
+    use std::fs;
+    use std::process::Command as StdCommand;
+
+    #[test]
+    fn build_git_args_includes_safety_flags_and_separator() {
+        let status =
+            build_git_args(GitAuditMode::Status, None, Some("src/main.rs")).expect("status args");
+        assert!(status.starts_with(&[
+            "-c".to_owned(),
+            "core.fsmonitor=false".to_owned(),
+            "-c".to_owned(),
+            "core.quotepath=false".to_owned(),
+            "-c".to_owned(),
+            "core.pager=cat".to_owned(),
+            "--no-pager".to_owned(),
+        ]));
+        assert!(status.ends_with(&["--".to_owned(), "src/main.rs".to_owned()]));
+
+        let diff = build_git_args(GitAuditMode::Diff, None, None).expect("diff args");
+        assert!(diff.contains(&"--no-ext-diff".to_owned()));
+        assert!(diff.contains(&"--no-textconv".to_owned()));
+
+        let diff_stat = build_git_args(GitAuditMode::DiffStat, None, None).expect("diff_stat args");
+        assert!(diff_stat.contains(&"--stat".to_owned()));
+
+        let log = build_git_args(GitAuditMode::Log, Some(5), None).expect("log args");
+        assert!(log.windows(2).any(|w| w == ["-n", "5"]));
+    }
+
+    #[test]
+    fn build_git_args_rejects_flag_injection() {
+        for bad in ["-e", "--exec=calc", "--output=/tmp/pwn", " -u"] {
+            let err = build_git_args(GitAuditMode::Diff, None, Some(bad))
+                .expect_err("must reject leading dash");
+            assert!(matches!(err, ToolError::InvalidParams(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn git_audit_runs_against_real_temp_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@meldkin.local"]);
+        run_git(&["config", "user.name", "Meldkin Test"]);
+        fs::write(dir.path().join("README.md"), "hello\n").expect("write readme");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial commit"]);
+
+        fs::write(dir.path().join("README.md"), "hello\nworld\n").expect("modify readme");
+
+        let guard = PathGuard::new(vec![RootEntry {
+            id: "repo".to_owned(),
+            path: dir.path().to_path_buf(),
+        }])
+        .expect("guard");
+
+        let status = git_audit(&guard, "repo", GitAuditMode::Status, None, None, None)
+            .await
+            .expect("git status");
+        assert!(status["output"]
+            .as_str()
+            .expect("output")
+            .contains("README.md"));
+
+        let log = git_audit(&guard, "repo", GitAuditMode::Log, Some(5), None, None)
+            .await
+            .expect("git log");
+        assert!(log["output"]
+            .as_str()
+            .expect("output")
+            .contains("initial commit"));
+
+        let diff = git_audit(
+            &guard,
+            "repo",
+            GitAuditMode::Diff,
+            None,
+            Some("README.md"),
+            None,
+        )
+        .await
+        .expect("git diff");
+        assert!(diff["output"].as_str().expect("output").contains("+world"));
+
+        let diff_stat = git_audit(&guard, "repo", GitAuditMode::DiffStat, None, None, None)
+            .await
+            .expect("git diff_stat");
+        assert!(diff_stat["output"]
+            .as_str()
+            .expect("output")
+            .contains("README.md"));
+    }
+}
