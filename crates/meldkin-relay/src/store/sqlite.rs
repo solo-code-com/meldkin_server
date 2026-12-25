@@ -41,6 +41,15 @@ pub struct DeviceRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeviceStatusRecord {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OAuthClientRecord {
     pub client_id: String,
     pub client_name: String,
@@ -153,9 +162,131 @@ impl SqliteStore {
                 expires_at INTEGER NOT NULL,
                 revoked_at INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS beta_invites (
+                code_hash TEXT PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER,
+                revoked_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Ok(())
+    }
+
+    /// Creates a beta invite code (storing only its SHA-256 `code_hash`).
+    pub fn create_beta_invite(
+        &self,
+        raw_code: &str,
+        label: &str,
+        max_uses: i64,
+        ttl_days: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let code_hash = sha256_hex(raw_code.trim());
+        let now = now_unix_secs();
+        let expires_at = ttl_days.map(|days| now + days.saturating_mul(86_400));
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO beta_invites (code_hash, label, max_uses, used_count, expires_at, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4, NULL, ?5)",
+            params![code_hash, label.trim(), max_uses.max(1), expires_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically consumes a beta invite code and creates a user in a single SQLite transaction.
+    /// If `email` already exists, the transaction rolls back so `used_count` is not consumed.
+    pub fn register_user_with_invite(
+        &self,
+        raw_invite: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<UserRecord, StoreError> {
+        let code_hash = sha256_hex(raw_invite.trim());
+        let normalized_email = email.trim().to_ascii_lowercase();
+        if normalized_email.is_empty() || !normalized_email.contains('@') {
+            return Err(StoreError::InvalidCredential);
+        }
+        let password_hash = hash_password(password)?;
+        let user_id = Uuid::new_v4().to_string();
+        let now = now_unix_secs();
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        let updated = tx.execute(
+            "UPDATE beta_invites
+             SET used_count = used_count + 1
+             WHERE code_hash = ?1
+               AND revoked_at IS NULL
+               AND used_count < max_uses
+               AND (expires_at IS NULL OR expires_at > ?2)",
+            params![code_hash, now],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::InvalidCredential);
+        }
+
+        tx.execute(
+            "INSERT INTO users (id, email, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, normalized_email, password_hash, now],
+        )?;
+        tx.commit()?;
+
+        Ok(UserRecord {
+            id: user_id,
+            email: normalized_email,
+        })
+    }
+
+    /// Lists all devices (including revoked) belonging to `user_id` for the `/account` portal.
+    pub fn list_user_devices_with_status(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<DeviceStatusRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, name, created_at, revoked_at
+             FROM devices WHERE user_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| {
+            Ok(DeviceStatusRecord {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                name: r.get(2)?,
+                created_at: r.get(3)?,
+                revoked_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Revokes a device owned by `user_id` and all its OAuth refresh tokens atomically.
+    pub fn revoke_device(&self, user_id: &str, device_id: &str) -> Result<bool, StoreError> {
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE devices SET revoked_at = ?1
+             WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+            params![now, device_id, user_id],
+        )?;
+        if affected > 0 {
+            tx.execute(
+                "UPDATE oauth_refresh_tokens SET revoked_at = ?1
+                 WHERE device_id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+                params![now, device_id, user_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(affected > 0)
     }
 
     /// Creates a new user with an Argon2id password hash.
@@ -637,6 +768,36 @@ mod tests {
         // Using rt-2 succeeds.
         assert!(store
             .rotate_refresh_token("rt-2", "rt-4", "cli-b", 3600)
+            .is_ok());
+    }
+
+    #[test]
+    fn beta_invite_atomic_consumption_and_email_collision_rollback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("relay.db")).expect("open");
+
+        store
+            .create_beta_invite("inv-alpha", "batch-1", 1, Some(7))
+            .expect("create invite");
+        let u1 = store
+            .register_user_with_invite("inv-alpha", "First@Example.com", "strongpass123")
+            .expect("first signup");
+        assert_eq!(u1.email, "first@example.com");
+
+        // Second signup with max_uses=1 must fail.
+        assert!(store
+            .register_user_with_invite("inv-alpha", "second@example.com", "strongpass123")
+            .is_err());
+
+        // Email collision rollback must not consume invite use count.
+        store
+            .create_beta_invite("inv-beta", "batch-2", 1, Some(7))
+            .expect("create invite 2");
+        assert!(store
+            .register_user_with_invite("inv-beta", "first@example.com", "strongpass123")
+            .is_err());
+        assert!(store
+            .register_user_with_invite("inv-beta", "new@example.com", "strongpass123")
             .is_ok());
     }
 }

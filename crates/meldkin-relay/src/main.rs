@@ -16,6 +16,10 @@ async fn main() {
         run_seed_cli(&args[2..]);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("create-invite") {
+        run_create_invite_cli(&args[2..]);
+        return;
+    }
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -104,4 +108,68 @@ fn run_seed_cli(args: &[String]) {
         "Seeded user '{}' ({}) and device '{}' ({})",
         user.email, user.id, device_name, device_id
     );
+}
+
+fn run_create_invite_cli(args: &[String]) {
+    let mut max_uses: i64 = 1;
+    let mut ttl_days: Option<i64> = Some(14);
+    let mut label = String::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-uses" => {
+                i += 1;
+                max_uses = args
+                    .get(i)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("--max-uses requires a positive integer");
+                        std::process::exit(2);
+                    });
+            }
+            "--ttl-days" => {
+                i += 1;
+                let days = args
+                    .get(i)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("--ttl-days requires an integer (0 for no expiry)");
+                        std::process::exit(2);
+                    });
+                ttl_days = if days <= 0 { None } else { Some(days) };
+            }
+            "--label" => {
+                i += 1;
+                label = args.get(i).cloned().unwrap_or_default();
+            }
+            other => {
+                eprintln!("Unknown flag '{other}'. Usage: meldkin-relay create-invite [--max-uses N] [--ttl-days D] [--label L]");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let db_path = std::env::var("MELDKIN_DB_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "meldkin-relay.db".to_owned());
+    let store = SqliteStore::open(std::path::Path::new(&db_path)).unwrap_or_else(|err| {
+        eprintln!("failed to open SQLite store: {err}");
+        std::process::exit(1);
+    });
+
+    let raw_code = format!(
+        "mk_inv_{}",
+        uuid::Uuid::new_v4().to_string().replace('-', "")
+    );
+    if let Err(err) = store.create_beta_invite(&raw_code, &label, max_uses, ttl_days) {
+        eprintln!("failed to create invite: {err}");
+        std::process::exit(1);
+    }
+
+    println!("Created beta invite (copy once, only SHA-256 hash is stored):");
+    println!("{raw_code}");
 }
