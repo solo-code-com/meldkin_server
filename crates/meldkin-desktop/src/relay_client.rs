@@ -22,6 +22,8 @@ use crate::tools::ToolDispatcher;
 pub const MIN_BACKOFF_MS: u64 = 1_000;
 /// Maximum reconnect backoff (60 seconds).
 pub const MAX_BACKOFF_MS: u64 = 60_000;
+/// Minimum uptime before a connection is considered stable and resets backoff.
+pub const STABLE_CONNECTION_SECS: u64 = 5;
 
 /// Current lifecycle state of the outbound relay connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,12 +144,11 @@ pub async fn run(
 
         match res {
             Ok((ws_stream, _)) => {
-                // Reset backoff immediately on successful WebSocket handshake.
-                attempt = 0;
+                let connected_at = tokio::time::Instant::now();
                 let _ = state_tx.send(RelayConnectionState::Online);
                 tracing::info!(relay_url = %cfg.relay_url, "connected to meldkin relay");
 
-                handle_connection(
+                let exit_reason = handle_connection(
                     ws_stream,
                     &store,
                     &dispatcher,
@@ -158,10 +159,34 @@ pub async fn run(
                 )
                 .await;
 
-                if *kill_rx.borrow() {
-                    let _ = state_tx.send(RelayConnectionState::Killed);
-                } else {
-                    let _ = state_tx.send(RelayConnectionState::Offline);
+                if connected_at.elapsed() >= Duration::from_secs(STABLE_CONNECTION_SECS) {
+                    attempt = 0;
+                }
+
+                match exit_reason {
+                    ConnectionExit::Shutdown => {
+                        let _ = state_tx.send(RelayConnectionState::Offline);
+                        break;
+                    }
+                    ConnectionExit::Killed => {
+                        let _ = state_tx.send(RelayConnectionState::Killed);
+                    }
+                    ConnectionExit::Reconfigure => {
+                        attempt = 0;
+                        let _ = state_tx.send(RelayConnectionState::Offline);
+                    }
+                    ConnectionExit::Disconnected => {
+                        let _ = state_tx.send(RelayConnectionState::Offline);
+                        let delay = next_backoff_ms(attempt, &mut rand::thread_rng());
+                        attempt = attempt.saturating_add(1);
+                        wait_backoff_or_wakeup(
+                            delay,
+                            &mut config_rx,
+                            &mut kill_rx,
+                            &mut shutdown_rx,
+                        )
+                        .await;
+                    }
                 }
             }
             Err(err) => {
@@ -209,6 +234,13 @@ async fn wait_backoff_or_wakeup(
     }
 }
 
+enum ConnectionExit {
+    Disconnected,
+    Reconfigure,
+    Killed,
+    Shutdown,
+}
+
 async fn handle_connection<S>(
     ws_stream: S,
     store: &Arc<StateStore>,
@@ -217,7 +249,8 @@ async fn handle_connection<S>(
     status_rx: &mut watch::Receiver<u64>,
     kill_rx: &mut watch::Receiver<bool>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) where
+) -> ConnectionExit
+where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
         + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
         + Unpin
@@ -239,7 +272,7 @@ async fn handle_connection<S>(
         let _ = sink.close().await;
     });
 
-    loop {
+    let exit_reason = loop {
         tokio::select! {
             frame = stream.next() => {
                 match frame {
@@ -250,12 +283,12 @@ async fn handle_connection<S>(
                         let _ = out_tx.try_send(Message::Pong(payload));
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        break;
+                        break ConnectionExit::Disconnected;
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
                         tracing::warn!(error = %err, "relay WebSocket read error");
-                        break;
+                        break ConnectionExit::Disconnected;
                     }
                 }
             }
@@ -268,27 +301,28 @@ async fn handle_connection<S>(
                 if res.is_ok() {
                     tracing::info!("configuration updated; reconnecting relay WebSocket");
                     let _ = out_tx.send(Message::Close(None)).await;
-                    break;
+                    break ConnectionExit::Reconfigure;
                 }
             }
             res = kill_rx.changed() => {
                 if res.is_ok() && *kill_rx.borrow() {
                     tracing::info!("kill switch activated; closing relay WebSocket");
                     let _ = out_tx.send(Message::Close(None)).await;
-                    break;
+                    break ConnectionExit::Killed;
                 }
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     let _ = out_tx.send(Message::Close(None)).await;
-                    break;
+                    break ConnectionExit::Shutdown;
                 }
             }
         }
-    }
+    };
 
     drop(out_tx);
     let _ = writer_handle.await;
+    exit_reason
 }
 
 async fn send_device_status(out_tx: &mpsc::Sender<Message>, store: &StateStore) {

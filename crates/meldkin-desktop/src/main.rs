@@ -58,6 +58,7 @@ async fn main() {
     ));
 
     let mut dashboard_handle = tokio::spawn(serve_dashboard(dashboard_state, shutdown_rx));
+    let mut dashboard_finished = false;
 
     tokio::select! {
         res = tokio::signal::ctrl_c() => {
@@ -67,6 +68,7 @@ async fn main() {
             tracing::info!("shutdown signal received; stopping meldkin-desktop");
         }
         res = &mut dashboard_handle => {
+            dashboard_finished = true;
             match res {
                 Ok(Err(err)) => tracing::error!(error = %err, "dashboard server exited with error"),
                 Err(err) => tracing::error!(error = %err, "dashboard task panicked"),
@@ -77,5 +79,7 @@ async fn main() {
 
     let _ = shutdown_tx.send(true);
     let _ = relay_handle.await;
-    let _ = dashboard_handle.await;
+    if !dashboard_finished {
+        let _ = dashboard_handle.await;
+    }
 }
