@@ -537,6 +537,44 @@ fn html_escape(input: &str) -> String {
     out
 }
 
+const PORTAL_CSS: &str = r#"
+:root{--bg:#09090b;--card:#111114;--elev:#18181b;--border:rgba(244,244,245,.08);--border-s:#27272a;--text:#f4f4f5;--muted:#a1a1aa;--emerald:#10b981;--emerald-bg:rgba(16,185,129,.14);--red:#ef4444;--red-bg:rgba(239,68,68,.14)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.5;padding:32px 16px}
+.auth-wrap{max-width:440px;margin:0 auto}
+.wrap{max-width:880px;margin:0 auto}
+.brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.logo{width:32px;height:32px;border-radius:8px;background:var(--emerald-bg);border:1px solid rgba(16,185,129,.35);color:var(--emerald);display:grid;place-items:center}
+.brand-name{font-weight:600;font-size:16px;letter-spacing:-.01em}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:22px;margin-bottom:16px}
+.notice{border-color:rgba(16,185,129,.45);background:linear-gradient(180deg,rgba(16,185,129,.08),var(--card))}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h2,h3{margin:0 0 10px;font-weight:600;letter-spacing:-.01em}
+p,ol{margin:0 0 12px;color:var(--muted)}
+ol{padding-left:20px}
+li{margin-bottom:6px}
+label{display:flex;flex-direction:column;gap:5px;margin-bottom:12px;font-size:13px;color:var(--muted)}
+input{width:100%;padding:9px 11px;border-radius:6px;border:1px solid var(--border-s);background:var(--bg);color:var(--text);font-size:13px}
+.form-row{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center}
+button{padding:9px 14px;border-radius:6px;border:1px solid transparent;background:var(--emerald);color:#022c22;font-weight:600;font-size:13px;cursor:pointer}
+.btn-full{width:100%}
+button.secondary{background:var(--elev);color:var(--text);border-color:var(--border-s)}
+button.danger{background:var(--red-bg);color:var(--red);border-color:rgba(239,68,68,.35)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;background:var(--bg);border:1px solid var(--border);padding:3px 7px;border-radius:5px;color:var(--emerald);word-break:break-all}
+.err{background:var(--red-bg);border:1px solid rgba(239,68,68,.35);color:#fca5a5;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
+a{color:var(--emerald);text-decoration:none}
+a:hover{text-decoration:underline}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);font-size:13px}
+th{color:var(--muted);font-size:12px;font-weight:500}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border-s);background:var(--elev);color:var(--muted)}
+.pill.on{color:var(--emerald);background:var(--emerald-bg);border-color:rgba(16,185,129,.35)}
+.pill.rev{color:var(--red);background:var(--red-bg);border-color:rgba(239,68,68,.35)}
+@media(max-width:640px){.form-row{grid-template-columns:1fr}}
+"#;
+
+const LOGO_SVG: &str = r#"<div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5l8 7 8-7v14"/></svg></div>"#;
+
 fn render_register_html(csrf_token: &str, error_msg: Option<&str>) -> String {
     let esc_csrf = html_escape(csrf_token);
     let err_html = error_msg
@@ -545,21 +583,24 @@ fn render_register_html(csrf_token: &str, error_msg: Option<&str>) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Meldkin Beta Registration</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:32px}}.card{{max-width:440px;margin:0 auto;background:#1e293b;padding:24px;border-radius:8px;border:1px solid #334155}}label{{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;font-size:.9rem}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{width:100%;padding:10px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}.err{{color:#fca5a5}}a{{color:#93c5fd}}</style>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Beta Registration</title>
+<style>{PORTAL_CSS}</style>
 </head>
-<body><div class="card">
+<body><div class="auth-wrap">
+<div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
+<div class="card">
 <h2>Meldkin Beta Sign Up</h2>
+<p>Zero-payload MCP relay for your local workspace.</p>
 {err_html}
 <form method="post" action="/beta/register">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <label>Invite Code<input type="text" name="invite_code" required></label>
   <label>Email<input type="email" name="email" required></label>
   <label>Password (min 10 chars)<input type="password" name="password" minlength="10" required></label>
-  <button type="submit">Create Beta Account</button>
+  <button type="submit" class="btn-full">Create Beta Account</button>
 </form>
-<p><a href="/account/login">Already have an account? Sign in</a></p>
-</div></body></html>"#
+<p style="margin-top:14px;margin-bottom:0"><a href="/account/login">Already have an account? Sign in</a></p>
+</div></div></body></html>"#
     )
 }
 
@@ -569,27 +610,29 @@ fn render_login_html(csrf_token: &str, error_msg: Option<&str>, beta_enabled: bo
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
         .unwrap_or_default();
     let signup_link = if beta_enabled {
-        r#"<p><a href="/beta/register">Have an invite code? Register here</a></p>"#
+        r#"<p style="margin-top:14px;margin-bottom:0"><a href="/beta/register">Have an invite code? Register here</a></p>"#
     } else {
         ""
     };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Meldkin Sign In</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:32px}}.card{{max-width:440px;margin:0 auto;background:#1e293b;padding:24px;border-radius:8px;border:1px solid #334155}}label{{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;font-size:.9rem}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{width:100%;padding:10px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}.err{{color:#fca5a5}}a{{color:#93c5fd}}</style>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Sign In</title>
+<style>{PORTAL_CSS}</style>
 </head>
-<body><div class="card">
+<body><div class="auth-wrap">
+<div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
+<div class="card">
 <h2>Meldkin Account Sign In</h2>
 {err_html}
 <form method="post" action="/account/login">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <label>Email<input type="email" name="email" required></label>
   <label>Password<input type="password" name="password" required></label>
-  <button type="submit">Sign In</button>
+  <button type="submit" class="btn-full">Sign In</button>
 </form>
 {signup_link}
-</div></body></html>"#
+</div></div></body></html>"#
     )
 }
 
@@ -623,12 +666,12 @@ fn render_account_html(
     for d in devices {
         let esc_id = html_escape(&d.id);
         let esc_name = html_escape(&d.name);
-        let status = if d.revoked_at.is_some() {
-            "Revoked"
+        let status_pill = if d.revoked_at.is_some() {
+            r#"<span class="pill rev">Revoked</span>"#
         } else if online_ids.contains(&d.id) {
-            "Online"
+            r#"<span class="pill on">Online</span>"#
         } else {
-            "Offline"
+            r#"<span class="pill">Offline</span>"#
         };
         let action = if d.revoked_at.is_none() {
             format!(
@@ -641,34 +684,34 @@ fn render_account_html(
             "-".to_owned()
         };
         rows.push_str(&format!(
-            "<tr><td>{esc_name}</td><td><code>{esc_id}</code></td><td>{status}</td><td>{action}</td></tr>"
+            "<tr><td>{esc_name}</td><td><code>{esc_id}</code></td><td>{status_pill}</td><td>{action}</td></tr>"
         ));
     }
 
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Meldkin Account</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;padding:24px}}.wrap{{max-width:860px;margin:0 auto}}.card{{background:#1e293b;padding:20px;border-radius:8px;border:1px solid #334155;margin-bottom:16px}}.notice{{border-color:#2563eb}}.row{{display:flex;justify-content:space-between;align-items:center}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:8px;border-bottom:1px solid #334155}}input{{padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9}}button{{padding:8px 12px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer}}button.danger{{background:#dc2626}}</style>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Account</title>
+<style>{PORTAL_CSS}</style>
 </head>
 <body><div class="wrap">
 <div class="card row">
-  <h2>Meldkin Account Portal</h2>
-  <form method="post" action="/account/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit">Sign Out</button></form>
+  <div class="brand" style="margin-bottom:0">{LOGO_SVG}<div><div class="brand-name">Meldkin Account Portal</div></div></div>
+  <form method="post" action="/account/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary">Sign Out</button></form>
 </div>
 {created_banner}
 <div class="card">
   <h3>Quick Setup (3 Steps)</h3>
   <p>MCP Endpoint: <code>{esc_endpoint}</code></p>
   <ol>
-    <li>Run <code>meldkin-desktop</code> locally and open <code>http://127.0.0.1:18099</code>.</li>
-    <li>Register a device below and paste the one-time <code>device_token</code> into Desktop Dashboard.</li>
-    <li>Add <code>{esc_endpoint}</code> to Gemini, Claude, or ChatGPT Web and sign in.</li>
+    <li>Download and launch <code>meldkin-desktop</code>, then open <code>http://127.0.0.1:18099</code>.</li>
+    <li>Create a device token below and paste it into the Desktop Dashboard Settings tab.</li>
+    <li>Add <code>{esc_endpoint}</code> as a custom MCP connector in Gemini, Claude, or ChatGPT Web and sign in.</li>
   </ol>
 </div>
 <div class="card">
   <h3>Register New Device</h3>
-  <form method="post" action="/account/devices">
+  <form method="post" action="/account/devices" class="form-row">
     <input type="hidden" name="csrf_token" value="{esc_csrf}">
     <input type="text" name="device_name" placeholder="Device Name (e.g. Workstation)" required>
     <input type="text" name="device_id" placeholder="Optional Device ID from Desktop">

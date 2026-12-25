@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Meldkin — Connect Your Local Workspace to Gemini, Claude &amp; ChatGPT Web</title>
+  <meta name="description" content="Zero-payload stateless MCP relay and sandboxed local desktop client. Give AI Web assistants read-only access to your local codebase without uploading your repo.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Meldkin — Stateless Local MCP Bridge for AI Web">
+  <meta property="og:description" content="Connect Gemini Web, Claude Web, and ChatGPT Web to your local workspace via one MCP endpoint with PathGuard, SecretRedactor, and Kill Switch.">
+  <meta property="og:url" content="https://meldkin.com/">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Meldkin — Local Workspace Bridge for AI Web">
+  <meta name="twitter:description" content="Zero-payload stateless MCP relay + open-source desktop client (v0.1.0-beta.1).">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container nav-row">
+      <a href="/" class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19V5l8 7 8-7v14" />
+          </svg>
+        </span>
+        <span>Meldkin</span>
+        <span class="ver-pill">v0.1.0-beta.1</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#security">Security</a>
+        <a href="#waitlist">Waitlist</a>
+        <a href="https://github.com/solo-code-com/meldkin_client" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://mcp.meldkin.com/beta/register" class="btn secondary">Beta Sign Up</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">Stateless MCP Relay &bull; Open-Source Desktop Client</span>
+          <h1>Give AI Web read-only access to your local codebase.</h1>
+          <p class="lead">
+            Connect Gemini Web, Claude Web, and ChatGPT Web directly to your local workspace via one MCP endpoint
+            <code>https://mcp.meldkin.com/mcp</code> &mdash; without syncing your repo to the cloud.
+          </p>
+          <div class="cta-row">
+            <a href="https://github.com/solo-code-com/meldkin_client/releases/latest" class="btn primary">Download Free Client</a>
+            <a href="https://mcp.meldkin.com/beta/register" class="btn secondary">Get Beta Access</a>
+          </div>
+          <p class="smartscreen-note">
+            Windows note: Unsigned beta binary may trigger SmartScreen &mdash; click <em>More info &rarr; Run anyway</em>,
+            or <a href="https://github.com/solo-code-com/meldkin_client" target="_blank" rel="noopener">build directly from source</a>.
+          </p>
+        </div>
+
+        <div class="terminal-card">
+          <div class="terminal-head">
+            <span>Single MCP Endpoint</span>
+            <span class="status-ok">OAuth 2.1 + PKCE</span>
+          </div>
+          <pre class="terminal-body">Endpoint:  https://mcp.meldkin.com/mcp
+Transport: Streamable HTTP &lt;-&gt; Outbound WSS
+Tools:     12 sandboxed workspace &amp; skill tools
+Privacy:   Zero-payload relay + SecretRedactor</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <h2>Built for Real Codebases</h2>
+        <div class="card-grid">
+          <article class="card">
+            <h3>12 Sandboxed MCP Tools</h3>
+            <p>Search code with ripgrep/gitignore rules, read line ranges, inspect symbols, audit git diffs safely, and load local agent skills.</p>
+          </article>
+          <article class="card">
+            <h3>Outbound WebSocket Tunnel</h3>
+            <p>No inbound ports, no router forwarding, no manual cloudflared setup. Works behind corporate NATs with instant Kill Switch control.</p>
+          </article>
+          <article class="card">
+            <h3>Curated Local Skills</h3>
+            <p>Ships with 37 MIT-licensed developer, security, and AI skills plus auto-discovery for custom local skill directories.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="security" class="section alt">
+      <div class="container">
+        <h2>Defense-in-Depth Security</h2>
+        <div class="card-grid">
+          <article class="card">
+            <h3>PathGuard &amp; Blocklist</h3>
+            <p>Canonical prefix enforcement stops symlink escapes and always blocks <code>.env*</code>, <code>*.pem</code>, <code>*.key</code>, <code>id_rsa*</code>, and <code>.git/*</code>.</p>
+          </article>
+          <article class="card">
+            <h3>SecretRedactor</h3>
+            <p>Scans every outgoing text payload locally before transmission to mask API tokens, cloud keys, and private key blocks.</p>
+          </article>
+          <article class="card">
+            <h3>Zero-Payload Cloud Relay</h3>
+            <p>The relay forwards encrypted frames in RAM without persisting source code, prompts, or tool outputs to disk.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="waitlist" class="section">
+      <div class="container waitlist-box">
+        <div>
+          <h2>Request a Beta Invite</h2>
+          <p class="lead-sm">Already have an invite code? <a href="https://mcp.meldkin.com/beta/register">Activate your Beta account here</a>.</p>
+        </div>
+        <form id="waitlist-form" class="waitlist-form">
+          <input type="email" id="wl-email" name="email" placeholder="you@company.com" required>
+          <select id="wl-client" name="ai_client">
+            <option value="gemini">Gemini Web</option>
+            <option value="claude">Claude Web</option>
+            <option value="chatgpt">ChatGPT Web</option>
+            <option value="multiple">Multiple AI Clients</option>
+          </select>
+          <input type="text" id="wl-hp" name="website" class="hp-field" tabindex="-1" autocomplete="off" aria-hidden="true">
+          <button type="submit" class="btn primary">Request Invite</button>
+        </form>
+        <p id="waitlist-msg" class="waitlist-msg" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-row">
+      <span>&copy; 2026 Meldkin &bull; MIT Open-Source Client</span>
+      <div class="footer-links">
+        <a href="https://github.com/solo-code-com/meldkin_client" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/solo-code-com/meldkin_client/releases/latest" target="_blank" rel="noopener">Releases</a>
+        <a href="https://mcp.meldkin.com/account">Account Portal</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

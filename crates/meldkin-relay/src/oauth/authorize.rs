@@ -332,35 +332,49 @@ fn render_consent_html(
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Authorize Meldkin MCP</title>
   <style>
-    body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #f1f5f9; padding: 32px; }}
-    .card {{ max-width: 460px; margin: 0 auto; background: #1e293b; padding: 24px; border-radius: 8px; border: 1px solid #334155; }}
-    label {{ display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; font-size: 0.9rem; }}
-    input, select {{ padding: 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #f1f5f9; }}
-    button {{ width: 100%; padding: 10px; border: none; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }}
-    .err {{ color: #fca5a5; }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; padding: 32px 16px; font-size: 14px; line-height: 1.5; }}
+    .wrap {{ max-width: 460px; margin: 0 auto; }}
+    .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; font-size: 16px; }}
+    .logo {{ width: 32px; height: 32px; border-radius: 8px; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #10b981; display: grid; place-items: center; }}
+    .card {{ background: #111114; padding: 22px; border-radius: 12px; border: 1px solid rgba(244, 244, 245, 0.08); }}
+    h2 {{ margin: 0 0 8px; font-size: 18px; }}
+    p {{ margin: 0 0 14px; color: #a1a1aa; font-size: 13px; }}
+    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #09090b; border: 1px solid rgba(244, 244, 245, 0.08); padding: 2px 6px; border-radius: 5px; color: #10b981; }}
+    label {{ display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; font-size: 13px; color: #a1a1aa; }}
+    input, select {{ width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid #27272a; background: #09090b; color: #f4f4f5; font-size: 13px; }}
+    button {{ width: 100%; padding: 10px; border: none; border-radius: 6px; background: #10b981; color: #022c22; font-weight: 600; cursor: pointer; margin-top: 4px; }}
+    .err {{ background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>Authorize {esc_client_name}</h2>
-    <p>Client ID: <code>{esc_client_id}</code></p>
-    {err_html}
-    <form method="post" action="/oauth/authorize">
-      <input type="hidden" name="client_id" value="{esc_client_id}">
-      <input type="hidden" name="redirect_uri" value="{esc_redirect_uri}">
-      <input type="hidden" name="state" value="{esc_state}">
-      <input type="hidden" name="code_challenge" value="{esc_challenge}">
-      <input type="hidden" name="code_challenge_method" value="S256">
-      <input type="hidden" name="csrf_token" value="{esc_csrf}">
-      <label>Email<input type="email" name="email" required></label>
-      <label>Password<input type="password" name="password" required></label>
-      {device_field}
-      <label>Scopes (space-separated)<input type="text" name="scope" value="{esc_scope}"></label>
-      <label>Allowed Roots (optional, comma-separated)<input type="text" name="allowed_roots" placeholder="Leave blank for all roots"></label>
-      <button type="submit">Approve &amp; Connect</button>
-    </form>
+  <div class="wrap">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5l8 7 8-7v14"/></svg></div>
+      <span>Meldkin OAuth 2.1 Consent</span>
+    </div>
+    <div class="card">
+      <h2>Authorize {esc_client_name}</h2>
+      <p>Client ID: <code>{esc_client_id}</code></p>
+      {err_html}
+      <form method="post" action="/oauth/authorize">
+        <input type="hidden" name="client_id" value="{esc_client_id}">
+        <input type="hidden" name="redirect_uri" value="{esc_redirect_uri}">
+        <input type="hidden" name="state" value="{esc_state}">
+        <input type="hidden" name="code_challenge" value="{esc_challenge}">
+        <input type="hidden" name="code_challenge_method" value="S256">
+        <input type="hidden" name="csrf_token" value="{esc_csrf}">
+        <label>Email<input type="email" name="email" required></label>
+        <label>Password<input type="password" name="password" required></label>
+        {device_field}
+        <label>Scopes (space-separated)<input type="text" name="scope" value="{esc_scope}"></label>
+        <label>Allowed Roots (optional, comma-separated)<input type="text" name="allowed_roots" placeholder="Leave blank for all roots"></label>
+        <button type="submit">Approve &amp; Connect</button>
+      </form>
+    </div>
   </div>
 </body>
 </html>"#
