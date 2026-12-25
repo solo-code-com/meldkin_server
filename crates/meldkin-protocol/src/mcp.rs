@@ -241,7 +241,11 @@ pub fn all_tools() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "skill_id": { "type": "string", "minLength": 1 }
+                    "skill_id": { "type": "string", "minLength": 1 },
+                    "resource_path": {
+                        "type": "string",
+                        "description": "Optional relative path to a supplementary file inside the skill (e.g. references/guide.md)."
+                    }
                 },
                 "required": ["skill_id"],
                 "additionalProperties": false

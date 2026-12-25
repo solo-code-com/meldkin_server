@@ -11,13 +11,20 @@ pub enum SkillTier {
     Pro,
 }
 
+fn default_version() -> String {
+    "0.1.0".to_owned()
+}
+
 /// Full manifest parsed from `skills-catalog/<skill-id>/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillManifest {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_version")]
     pub version: String,
     pub description: String,
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -26,6 +33,8 @@ pub struct SkillManifest {
     pub tier: SkillTier,
     #[serde(default)]
     pub required_tools: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
 }
 
 /// Compact representation returned by `list_skills`.
@@ -35,9 +44,13 @@ pub struct SkillSummary {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(default)]
+    pub category: Option<String>,
     pub tags: Vec<String>,
     pub tier: SkillTier,
     pub required_tools: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
 }
 
 impl From<&SkillManifest> for SkillSummary {
@@ -47,9 +60,11 @@ impl From<&SkillManifest> for SkillSummary {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             description: manifest.description.clone(),
+            category: manifest.category.clone(),
             tags: manifest.tags.clone(),
             tier: manifest.tier,
             required_tools: manifest.required_tools.clone(),
+            allowed_tools: manifest.allowed_tools.clone(),
         }
     }
 }
@@ -61,6 +76,10 @@ pub struct SkillInstructionsResponse {
     pub name: String,
     pub version: String,
     pub instructions: String,
+    #[serde(default)]
+    pub available_resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
 }
 
 #[cfg(test)]
@@ -72,18 +91,21 @@ mod tests {
         let json = r#"{
             "id": "minimal",
             "name": "Minimal Skill",
-            "version": "0.1.0",
             "description": "Minimal manifest without optional fields."
         }"#;
 
         let manifest: SkillManifest = serde_json::from_str(json).expect("parse minimal manifest");
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.category, None);
         assert_eq!(manifest.tier, SkillTier::Free);
         assert!(manifest.required_tools.is_empty());
+        assert!(manifest.allowed_tools.is_empty());
         assert!(manifest.tags.is_empty());
         assert!(!manifest.default_enabled);
 
         let summary = SkillSummary::from(&manifest);
         assert_eq!(summary.id, "minimal");
+        assert_eq!(summary.version, "0.1.0");
         assert_eq!(summary.tier, SkillTier::Free);
     }
 
@@ -94,16 +116,41 @@ mod tests {
             name: "Deep Audit".to_owned(),
             version: "2.0.0".to_owned(),
             description: "Extended audit workflow.".to_owned(),
+            category: Some("security".to_owned()),
             tags: vec!["audit".to_owned()],
             default_enabled: false,
             tier: SkillTier::Pro,
             required_tools: vec!["search_code".to_owned(), "git_audit".to_owned()],
+            allowed_tools: vec!["read_file".to_owned()],
         };
 
         let value = serde_json::to_value(&manifest).expect("serialize manifest");
         assert_eq!(value["tier"], "pro");
+        assert_eq!(value["category"], "security");
         let decoded: SkillManifest = serde_json::from_value(value).expect("deserialize manifest");
         assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn instructions_response_omits_none_resource_path() {
+        let resp = SkillInstructionsResponse {
+            id: "code-review".to_owned(),
+            name: "Code Review".to_owned(),
+            version: "1.0.0".to_owned(),
+            instructions: "Follow steps.".to_owned(),
+            available_resources: vec!["references/guide.md".to_owned()],
+            resource_path: None,
+        };
+        let value = serde_json::to_value(&resp).expect("serialize response");
+        assert!(value.get("resource_path").is_none());
+        assert_eq!(value["available_resources"][0], "references/guide.md");
+
+        let with_resource = SkillInstructionsResponse {
+            resource_path: Some("references/guide.md".to_owned()),
+            ..resp
+        };
+        let value = serde_json::to_value(&with_resource).expect("serialize with resource");
+        assert_eq!(value["resource_path"], "references/guide.md");
     }
 
     #[test]
