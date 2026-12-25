@@ -1,0 +1,3 @@
+//! Meldkin Desktop Client library: paths, security primitives, and MCP tool execution.
+
+pub mod paths;
