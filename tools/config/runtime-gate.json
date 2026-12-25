@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "mode": "per-invariant",
+  "description": "Runtime Contract gate mode, read by tools/runtime_probe.py resolve_gate_mode(). per-invariant (default) blocks only when a failing probe backs an invariant marked enforcement=blocking in contracts/invariants.json; advisory forces the gate off; blocking forces it on and replaces the legacy value enforce. A missing file, a missing mode key, or an unreadable or invalid file resolves to per-invariant with a warning on stderr."
+}

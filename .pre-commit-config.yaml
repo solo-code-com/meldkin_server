@@ -1,0 +1,89 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+        # Reference checkouts of upstream projects get unpacked inside the repo
+        # during review. They are never ours to format, and .gitignore does not
+        # cover pre-commit hooks (ruff honours .gitignore; these hooks do not).
+        # One anchor reused below, so adding a checkout is a single edit -- the
+        # hardcoded `cocoindex-code-main/` had gone stale while five other names
+        # sat unprotected.
+        exclude: &vendored_exclude ^(\.kilo/|\.opencode/|\.claude/skills/|\.copilot/skill/|\.gemini/antigravity/skills/|(?:agentic-awesome-skills-main|deepseek-harness-master|open-code-review-main|antigravity-sdk-python-main|learn-harness-engineering-main)/)
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+        # Deliberately not just *vendored_exclude: the Cordis patches under
+        # integrations/dsh-solo-plugins/profiles/ carry `!!js` tags the DSH kernel
+        # and the packaged presets evaluate, which PyYAML cannot construct. Excluding those files keeps
+        # every other YAML in the tree checked; weakening the hook (or hand-editing
+        # the patches) would hide real YAML breakage instead.
+        exclude: ^(\.kilo/|\.opencode/|(?:agentic-awesome-skills-main|deepseek-harness-master|open-code-review-main|antigravity-sdk-python-main|learn-harness-engineering-main)/|integrations/dsh-solo-plugins/(?:profiles|packages/solo-code/presets)/)
+      - id: check-json
+        exclude: *vendored_exclude
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: check-merge-conflict
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    # Pinned to v0.9.1 on purpose: the committed sources are formatted with this
+    # line (bumping to 0.15.x reformats 59 files -- a change of its own). Its one
+    # stale rule, UP038, is satisfied in code as `isinstance(x, int | float)`;
+    # the checklist's newer ruff no longer raises UP038, so both agree.
+    rev: v0.9.1
+    hooks:
+      - id: ruff
+        args: [--fix]
+        exclude: *vendored_exclude
+      - id: ruff-format
+        exclude: *vendored_exclude
+
+  - repo: local
+    hooks:
+      # Three local entries. tools/hook_runner.py holds the always-run gates -
+      # garden-drift, security-scan, review-advisory, review-receipt, prose-lint
+      # - and runs them concurrently, printing one line per gate where pre-commit
+      # ran them one after another and the wait was their sum.
+      # The file-writing hooks above must stay above this block: a scanner that
+      # reads a file while ruff --fix rewrites it reports drift that is not there.
+      #
+      # validate-schemas and eslint keep their own entries because their
+      # behaviour depends on the staged file list: their filters decide when they
+      # apply, and the runner is invoked with pass_filenames: false, so it never
+      # sees that list.
+      # - validate-schemas applies only to .kilo/agents, .kilo/skill,
+      #   .opencode/agents and .opencode/skill.
+      # - eslint is optional: it skips with a message when node_modules is
+      #   missing, and lints the project rather than the staged files.
+      # - security-scan runs with --strict so the injection-pattern half actually
+      #   runs. review-advisory only measures and always exits 0; review-receipt
+      #   blocks, and the remedy is to run record after /review.
+      - id: validate-schemas
+        name: Validate agent/skill schemas
+        entry: python tools/validate_schemas.py
+        language: system
+        types: [text]
+        files: ^(\.kilo/agents/|\.kilo/skill/|\.opencode/agents/|\.opencode/skill/)
+        pass_filenames: false
+
+      - id: eslint
+        name: ESLint (Node.js plugins)
+        entry: bash -c 'if [ ! -d node_modules/eslint ] && [ ! -d node_modules/.bin ]; then echo "eslint toolchain not installed - skipped"; exit 0; fi; npx eslint --max-warnings 0'
+        language: system
+        files: ^\.opencode/plugins/.*\.js$
+        pass_filenames: false
+        # ESLint is optional — gracefully skip if not installed
+        always_run: false
+
+      - id: gate-runner
+        name: Local gates (parallel)
+        entry: python tools/hook_runner.py
+        language: system
+        # false on purpose: `pre-commit run --all-files` passes every tracked path,
+        # 689 of them exceed the Windows command-line limit, pre-commit splits the
+        # list into 12 batches, and each batch would run every gate again (21.0 s
+        # measured, slower than the separate entries this replaces). With no
+        # filenames the runner treats the run as a full one and runs its
+        # always-run gates once, in about 5 s.
+        pass_filenames: false
+        always_run: true

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "small_model": "opencode-go/deepseek-v4.1-flash",
+  "default_agent": "solocode-orchestrator",
+  "agents": {
+    "architect": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "planner": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "code-reviewer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "security-auditor": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "python-reviewer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "typescript-reviewer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "database-reviewer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "code-skeptic": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "web-performance-auditor": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "test-engineer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "tdd-guide": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "refactor-cleaner": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "code-simplifier": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "solo-code-engineer": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "solocode-orchestrator": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "data": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    }
+  },
+  "permission": {
+    "edit": "ask",
+    "external_directory": "ask",
+    "bash": {
+      "*": "ask",
+      "python .github/scripts/security_scan.py *": "allow",
+      "python .github/scripts/checklist.py *": "allow",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git add*": "allow",
+      "git commit*": "allow",
+      "git push*": "ask",
+      "git reset --hard*": "deny",
+      "git push --force*": "deny",
+      "rm -rf *": "deny",
+      "del /s /q *": "deny",
+      "DROP TABLE*": "deny",
+      "DROP DATABASE*": "deny"
+    },
+    "skill": {
+      "*": "allow",
+      "ci-cd-and-automation": "ask",
+      "permission-guard": "ask",
+      "plan": "ask",
+      "planning-and-task-breakdown": "ask",
+      "requesting-code-review": "ask",
+      "shipping-and-launch": "ask",
+      "spec-driven-development": "ask",
+      "subagent-driven-development": "ask",
+      "task-delegation": "ask",
+      "wayfinder": "ask"
+    }
+  }
+}

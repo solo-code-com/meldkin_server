@@ -1,0 +1,196 @@
+# Solo-Code Harness Manifest
+# ===========================
+# File này đánh dấu ranh giới giữa harness infrastructure và code dự án.
+# AI Model: đọc file này trước khi phân tích codebase.
+#
+# MỌI FILE/THƯ MỤC trong [boundaries] dirs là HARNESS — KHÔNG phải code dự án.
+# Không sửa, không phân tích như logic nghiệp vụ.
+# .github/, .vscode/, tools/ là thư mục DÙNG CHUNG — chỉ những đường dẫn trong
+# [shared_files] mới là harness; file khác ở đó là CODE DỰ ÁN.
+
+[harness]
+version = "4.4.0"
+source = "solo-code-io/solo-code-cli"
+generated_at = "2026-12-25T03:20:48Z"
+mode = "target"
+content_fingerprint = "sha256:1cb29b9bc38d1fbc0928e1ebce1d48f6a9465efc8a2bfccdbb020c85d9bc533b"
+# sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
+
+# --- ENGINE STATUS (v4.4.0) ---
+# .opencode/  -> first-class primary agent engine, now targeting OpenCode v2
+#                (@opencode/cli + @opencode/plugin; the v1 line opencode-ai /
+#                @opencode-ai/plugin is retired). tools/opencode_engine.py
+#                regenerates agents, commands, on-demand skills under
+#                `.opencode/skills/` for `.kilo/instruction/*.md`, and a config
+#                split across root `opencode.json` (v1-safe: model + legacy
+#                `permission`) and `.opencode/opencode.json` (v2-only
+#                `providers`) so the host IDE's bundled OpenCode v1 stays clean.
+# .copilot/   -> RETIRED 2026-11-24. No longer generated; a stale copy in a
+#                target is removed by the retired-directory cleanup.
+# codex       -> RETIRED 2026-11-24. Launcher and tools/codex_*.py are gone; a
+#                stale target is cleaned by the retired-file lists.
+# jcode       -> RETIRED in v4.1.0. Launcher jcode.ps1 removed; no dedicated
+#                harness dir. Older deploys are cleaned via the
+#                RETIRED_ROOT_FILES entry in tools/deploy.py.
+
+[boundaries]
+# Thư mục harness — toàn bộ nội dung là harness, KHÔNG chứa code dự án
+dirs = [
+    ".kilo",
+    ".gemini",
+    ".opencode",
+    ".contracts",
+    ".agents",
+]
+
+# Thư mục DÙNG CHUNG — harness đặt file vào đây, nhưng dự án CŨNG sở hữu file
+# riêng ở đây (CI workflow, CODEOWNERS, script dev, cấu hình editor...).
+#
+# AI Model: KHÔNG được coi cả thư mục này là harness. Chỉ những đường dẫn
+# liệt kê trong [shared_files] mới là harness; MỌI file khác trong các thư mục
+# này là CODE DỰ ÁN — đọc, phân tích và sửa như bình thường.
+shared_dirs = [
+    ".github",
+    ".vscode",
+    "tools",
+]
+
+[shared_files]
+# Đường dẫn chính xác của file harness nằm trong shared_dirs. Danh sách này
+# được sinh ra từ nội dung deploy thực tế, không phải viết tay.
+paths = [
+    ".github/pull_request_template.md",
+    ".github/scripts/__init__.py",
+    ".github/scripts/boundary_audit.py",
+    ".github/scripts/check_skips.py",
+    ".github/scripts/checklist.py",
+    ".github/scripts/eval_harness.py",
+    ".github/scripts/security-allowlist.txt",
+    ".github/scripts/security_scan.py",
+    ".vscode/mcp.json",
+    "tools/__init__.py",
+    "tools/_common.py",
+    "tools/_delegate_core.py",
+    "tools/_delegate_test_helpers.py",
+    "tools/_version.py",
+    "tools/affected_tests.py",
+    "tools/agent_scope.py",
+    "tools/antigravity_delegate.py",
+    "tools/antigravity_probe.py",
+    "tools/bench_context_pack.py",
+    "tools/bench_garden.py",
+    "tools/bench_skill_router.py",
+    "tools/benchmark_executors.py",
+    "tools/check_bypass_claims.py",
+    "tools/check_lint_budget.py",
+    "tools/check_model_catalog.py",
+    "tools/check_stdlib_only.py",
+    "tools/check_text_hygiene.py",
+    "tools/circuit_breaker.py",
+    "tools/claude-code-env.ps1",
+    "tools/codex-env.ps1",
+    "tools/compaction.py",
+    "tools/config/coverage-budget.json",
+    "tools/config/dispatch.json",
+    "tools/config/historical-docs.txt",
+    "tools/config/lint-budget.json",
+    "tools/config/model-pricing.json",
+    "tools/config/model-roles.json",
+    "tools/config/prose-budget.json",
+    "tools/config/review-policy.json",
+    "tools/config/runtime-gate.json",
+    "tools/conftest.py",
+    "tools/context_pack.py",
+    "tools/control_paths.py",
+    "tools/coverage_gate.py",
+    "tools/dead_code_audit.py",
+    "tools/dispatch.py",
+    "tools/dsh_delegate.py",
+    "tools/env_file.py",
+    "tools/eval/behavioral_eval_v1.json",
+    "tools/eval/routing_eval_v1.json",
+    "tools/failure_ledger.py",
+    "tools/free_arm.py",
+    "tools/free_claude.ps1",
+    "tools/free_claude.sh",
+    "tools/free_codex.ps1",
+    "tools/free_codex.sh",
+    "tools/free_delegate.py",
+    "tools/fuzz_guard_parity.py",
+    "tools/gov_gate.py",
+    "tools/guard_hook.py",
+    "tools/guard_rules.py",
+    "tools/gui/index.html",
+    "tools/gui_server.py",
+    "tools/harness_fingerprint.py",
+    "tools/hook_runner.py",
+    "tools/jev_decide.py",
+    "tools/kilo_cli_delegate.py",
+    "tools/kilo_server_manager.py",
+    "tools/meter.py",
+    "tools/model_api.py",
+    "tools/mutate_security.py",
+    "tools/opencode_delegate.py",
+    "tools/opencode_engine.py",
+    "tools/portfolio.py",
+    "tools/post_run_checks.py",
+    "tools/prose_lint.py",
+    "tools/protected_state.py",
+    "tools/provider_audit.py",
+    "tools/restore.py",
+    "tools/retention.py",
+    "tools/review_check.py",
+    "tools/review_pack.py",
+    "tools/review_receipt.py",
+    "tools/router.py",
+    "tools/router_eval.py",
+    "tools/run_behavioral_eval.py",
+    "tools/run_routing_eval.py",
+    "tools/runtime_probe.py",
+    "tools/session_control.py",
+    "tools/session_registry.py",
+    "tools/shared_state.py",
+    "tools/shared_state_schema.sql",
+    "tools/skill_index.py",
+    "tools/skill_proposal.py",
+    "tools/skill_router.py",
+    "tools/skills_engine.py",
+    "tools/task_receipt.py",
+    "tools/test_cache.py",
+    "tools/tier_gate.py",
+    "tools/validate_schemas.py",
+    "tools/win_sandbox.py",
+    "tools/worker_preflight.py",
+    "tools/workspace_snapshot.py",
+    "tools/worktree.py",
+    "tools/wsl_sandbox.sh",
+]
+
+# File gốc harness — KHÔNG phải code dự án
+files = [
+    "AGENTS.md",
+    "agent.yaml",
+    "kilo.jsonc",
+    "opencode.json",
+    ".mcp.json",
+    ".ruff.toml",
+    ".gitleaks.toml",
+    "eslint.config.mjs",
+    "Makefile",
+    "pyproject.toml",
+    "opencode-env.ps1",
+    "antigravity-env.sh",
+    "opencode-env.sh",
+    "init.sh",
+    ".env.template",
+    "verify.sh",
+    "extensions_config.json",
+    ".gitignore",
+    ".pre-commit-config.yaml",
+]
+
+# File đánh dấu dành riêng cho harness
+markers = [
+    ".harness.lock",
+    ".solocode",
+]

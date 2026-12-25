@@ -1,0 +1,45 @@
+{
+  "_comment": "The roles map is reference only and is not edited by generators.",
+  "roles": {
+    "deep-reasoning": "opencode-go/deepseek-v4.1-flash",
+    "independent-review": "opencode-go/deepseek-v4.1-flash",
+    "adversarial-review": "opencode-go/deepseek-v4.1-flash",
+    "fast-broad": "opencode-go/deepseek-v4.1-flash",
+    "mechanical": "opencode-go/deepseek-v4.1-flash",
+    "default-executor": "opencode-go/deepseek-v4.1-flash",
+    "orchestrator": "opencode-go/deepseek-v4.1-flash",
+    "routing-brain": "opencode-go/deepseek-v4.1-flash",
+    "routing-brain-fallback": "opencode-go/deepseek-v4-pro"
+  },
+  "agents": {
+    "architect": "deep-reasoning",
+    "planner": "deep-reasoning",
+    "code-reviewer": "independent-review",
+    "security-auditor": "independent-review",
+    "python-reviewer": "independent-review",
+    "typescript-reviewer": "independent-review",
+    "database-reviewer": "independent-review",
+    "code-skeptic": "adversarial-review",
+    "web-performance-auditor": "fast-broad",
+    "test-engineer": "mechanical",
+    "tdd-guide": "mechanical",
+    "refactor-cleaner": "mechanical",
+    "code-simplifier": "mechanical",
+    "solo-code-engineer": "default-executor",
+    "solocode-orchestrator": "orchestrator",
+    "data": "default-executor"
+  },
+  "routing_brains": [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/deepseek-v4-pro"
+  ],
+  "harness_profiles": {
+    "default": "strict",
+    "by_family": {
+      "deepseek": "strict",
+      "chatgpt": "lean",
+      "claude": "lean",
+      "gemini": "lean"
+    }
+  }
+}
