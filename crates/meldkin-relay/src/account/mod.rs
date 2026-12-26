@@ -241,8 +241,9 @@ pub async fn post_logout(
 
 /// `GET /account`
 pub async fn get_account(State(state): State<AccountState>, headers: HeaderMap) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
-        return redirect_with_cookies("/account/login", &[]);
+    let Some(user_id) = verify_existing_session_user(&state, &headers) else {
+        let cleared = clear_session_cookie(&state.config);
+        return redirect_with_cookies("/account/login", &[cleared]);
     };
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
     render_account_page(&state, &user_id, &csrf_token, None, &[csrf_cookie])
@@ -400,7 +401,7 @@ pub async fn get_pair(
         return plain_no_store(StatusCode::BAD_REQUEST, msg);
     }
 
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+    let Some(user_id) = verify_existing_session_user(&state, &headers) else {
         let mut pair_url = Url::parse("https://local.invalid/account/pair").expect("valid base");
         pair_url
             .query_pairs_mut()
@@ -412,7 +413,8 @@ pub async fn get_pair(
         let mut login_url = Url::parse("https://local.invalid/account/login").expect("valid base");
         login_url.query_pairs_mut().append_pair("next", &next_path);
         let target = format!("/account/login?{}", login_url.query().unwrap_or_default());
-        return redirect_with_cookies(&target, &[]);
+        let cleared = clear_session_cookie(&state.config);
+        return redirect_with_cookies(&target, &[cleared]);
     };
 
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
@@ -432,8 +434,9 @@ pub async fn post_pair(
     headers: HeaderMap,
     Form(form): Form<PairForm>,
 ) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
-        return redirect_with_cookies("/account/login", &[]);
+    let Some(user_id) = verify_existing_session_user(&state, &headers) else {
+        let cleared = clear_session_cookie(&state.config);
+        return redirect_with_cookies("/account/login", &[cleared]);
     };
     if !verify_csrf_cookie(
         &headers,
@@ -456,15 +459,18 @@ pub async fn post_pair(
     let device_name = form.device_name.trim();
     let raw_token = generate_hex_token(32);
 
-    if state
-        .store
-        .upsert_and_rotate_device(device_id, &user_id, device_name, &raw_token)
-        .is_err()
+    if let Err(err) =
+        state
+            .store
+            .upsert_and_rotate_device(device_id, &user_id, device_name, &raw_token)
     {
-        return plain_no_store(
-            StatusCode::CONFLICT,
-            "failed to pair device (device_id belongs to another account)",
-        );
+        return match err {
+            crate::store::sqlite::StoreError::InvalidCredential => plain_no_store(
+                StatusCode::CONFLICT,
+                "failed to pair device (device_id belongs to another account)",
+            ),
+            _ => plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to pair device"),
+        };
     }
     state.hub.disconnect_device(&user_id, device_id);
 
@@ -586,6 +592,14 @@ fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
 fn clear_session_cookie(config: &RelayConfig) -> String {
     let secure = secure_attr(&config.public_base_url);
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+}
+
+fn verify_existing_session_user(state: &AccountState, headers: &HeaderMap) -> Option<String> {
+    let uid = verify_session_cookie(headers, &state.config.jwt_secret)?;
+    match state.store.get_user_by_id(&uid) {
+        Ok(Some(_)) => Some(uid),
+        _ => None,
+    }
 }
 
 pub(crate) fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<String> {
@@ -1537,5 +1551,83 @@ mod tests {
             .await
             .expect("post pair 2");
         assert_eq!(post_pair2.status(), reqwest::StatusCode::OK);
+
+        // New user with invite code: /account/login?next=... -> /beta/register?next=... -> /account/pair -> POST /account/pair.
+        store
+            .create_beta_invite("mk_inv_pair_test_123", "pair-test", 1, None)
+            .expect("create invite");
+        assert!(login_html.contains("/beta/register?next="));
+        let reg_marker = "href=\"/beta/register?next=";
+        let r_start = login_html.find(reg_marker).expect("reg link") + "href=\"".len();
+        let r_end = r_start + login_html[r_start..].find('"').expect("reg link end");
+        let reg_path = login_html[r_start..r_end].replace("&amp;", "&");
+
+        let reg_page = client
+            .get(format!("{base_url}{reg_path}"))
+            .send()
+            .await
+            .expect("reg page");
+        assert_eq!(reg_page.status(), reqwest::StatusCode::OK);
+        let reg_csrf_cookie = extract_cookie_pair(reg_page.headers(), CSRF_COOKIE_NAME);
+        let reg_html = reg_page.text().await.expect("reg html");
+        let reg_csrf = extract_hidden_csrf(&reg_html);
+        let rn_start = reg_html.find(next_marker).expect("reg next") + next_marker.len();
+        let rn_end = rn_start + reg_html[rn_start..].find('"').expect("reg next end");
+        let reg_next = reg_html[rn_start..rn_end].replace("&amp;", "&");
+
+        let reg_post = client
+            .post(format!("{base_url}/beta/register"))
+            .header("cookie", &reg_csrf_cookie)
+            .form(&[
+                ("invite_code", "mk_inv_pair_test_123"),
+                ("email", "newbeta@meldkin.dev"),
+                ("password", "very-strong-password"),
+                ("csrf_token", reg_csrf.as_str()),
+                ("next", reg_next.as_str()),
+            ])
+            .send()
+            .await
+            .expect("reg post");
+        assert_eq!(reg_post.status(), reqwest::StatusCode::FOUND);
+        let new_sess_cookie = extract_cookie_pair(reg_post.headers(), SESSION_COOKIE_NAME);
+        let new_pair_loc = reg_post
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(new_pair_loc.starts_with("/account/pair?"));
+
+        let new_pair_page = client
+            .get(format!("{base_url}{new_pair_loc}"))
+            .header("cookie", &new_sess_cookie)
+            .send()
+            .await
+            .expect("new pair page");
+        assert_eq!(new_pair_page.status(), reqwest::StatusCode::OK);
+        let new_pair_csrf_cookie = extract_cookie_pair(new_pair_page.headers(), CSRF_COOKIE_NAME);
+        let new_pair_csrf =
+            extract_hidden_csrf(&new_pair_page.text().await.expect("new pair html"));
+
+        let new_post_pair = client
+            .post(format!("{base_url}/account/pair"))
+            .header(
+                "cookie",
+                format!("{new_sess_cookie}; {new_pair_csrf_cookie}"),
+            )
+            .form(&[
+                ("device_id", "pair-dev-new-user"),
+                ("device_name", "New-Laptop"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+                ("csrf_token", new_pair_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("new post pair");
+        assert_eq!(new_post_pair.status(), reqwest::StatusCode::OK);
+        let new_post_html = new_post_pair.text().await.expect("new post pair html");
+        assert!(new_post_html.contains("name=\"device_token\""));
     }
 }
