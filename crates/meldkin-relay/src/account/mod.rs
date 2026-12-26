@@ -472,8 +472,6 @@ pub async fn post_pair(
             _ => plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to pair device"),
         };
     }
-    state.hub.disconnect_device(&user_id, device_id);
-
     let html = render_pair_postback_html(form.callback.trim(), form.state.trim(), &raw_token);
     html_response(StatusCode::OK, html, &[])
 }
