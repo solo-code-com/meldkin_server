@@ -17,8 +17,9 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use crate::account::{
-    get_account, get_beta_register, get_login, post_beta_register, post_create_device, post_login,
-    post_logout, post_reactivate_device, post_revoke_device, AccountState,
+    get_account, get_beta_register, get_login, post_beta_register, post_create_device,
+    post_delete_device, post_login, post_logout, post_reactivate_device, post_revoke_device,
+    AccountState,
 };
 use crate::admin::{
     get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_login,
@@ -102,6 +103,10 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route(
             "/account/devices/{device_id}/reactivate",
             post(post_reactivate_device),
+        )
+        .route(
+            "/account/devices/{device_id}/delete",
+            post(post_delete_device),
         )
         .with_state(account_state);
 

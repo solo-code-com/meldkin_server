@@ -322,6 +322,35 @@ pub async fn post_reactivate_device(
     redirect_with_cookies("/account", &[])
 }
 
+/// `POST /account/devices/{device_id}/delete`
+pub async fn post_delete_device(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    AxumPath(device_id): AxumPath<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    if state
+        .store
+        .delete_revoked_device(&user_id, &device_id)
+        .is_err()
+    {
+        return plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to remove device");
+    }
+    redirect_with_cookies("/account", &[])
+}
+
 fn render_account_page(
     state: &AccountState,
     user_id: &str,
@@ -713,6 +742,10 @@ fn render_account_html(
                 r#"<form method="post" action="/account/devices/{esc_id}/reactivate" style="display:inline">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <button type="submit" class="secondary">Reactivate</button>
+</form>
+<form method="post" action="/account/devices/{esc_id}/delete" style="display:inline;margin-left:6px">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <button type="submit" class="danger">Remove</button>
 </form>"#
             )
         };
@@ -1008,6 +1041,71 @@ mod tests {
             .expect("ws reconnect after reactivate");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(hub.get_connection(&beta_user_id, "beta-dev-1").is_some());
+
+        // Active device cannot be deleted before revoking.
+        assert!(!store
+            .delete_revoked_device(&beta_user_id, "beta-dev-1")
+            .expect("delete active guard"));
+
+        // Revoke again, remove it, and re-add the same device_id.
+        let acct_active = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("acct active");
+        let csrf_c2 = extract_cookie_pair(acct_active.headers(), CSRF_COOKIE_NAME);
+        let csrf2 = extract_hidden_csrf(&acct_active.text().await.expect("acct active html"));
+        let rev2 = client
+            .post(format!("{base_url}/account/devices/beta-dev-1/revoke"))
+            .header("cookie", format!("{sess_cookie}; {csrf_c2}"))
+            .form(&[("csrf_token", csrf2.as_str())])
+            .send()
+            .await
+            .expect("rev2");
+        assert_eq!(rev2.status(), reqwest::StatusCode::FOUND);
+
+        let acct_rev2 = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("acct rev2");
+        let csrf_c3 = extract_cookie_pair(acct_rev2.headers(), CSRF_COOKIE_NAME);
+        let rev2_html = acct_rev2.text().await.expect("acct rev2 html");
+        assert!(rev2_html.contains("/account/devices/beta-dev-1/delete"));
+        let csrf3 = extract_hidden_csrf(&rev2_html);
+
+        let del_resp = client
+            .post(format!("{base_url}/account/devices/beta-dev-1/delete"))
+            .header("cookie", format!("{sess_cookie}; {csrf_c3}"))
+            .form(&[("csrf_token", csrf3.as_str())])
+            .send()
+            .await
+            .expect("delete revoked device");
+        assert_eq!(del_resp.status(), reqwest::StatusCode::FOUND);
+
+        // Re-add the exact same device_id.
+        let acct_after_del = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("acct after del");
+        let csrf_c4 = extract_cookie_pair(acct_after_del.headers(), CSRF_COOKIE_NAME);
+        let csrf4 = extract_hidden_csrf(&acct_after_del.text().await.expect("acct del html"));
+        let readd_resp = client
+            .post(format!("{base_url}/account/devices"))
+            .header("cookie", format!("{sess_cookie}; {csrf_c4}"))
+            .form(&[
+                ("device_name", "Beta-PC-Readded"),
+                ("device_id", "beta-dev-1"),
+                ("csrf_token", csrf4.as_str()),
+            ])
+            .send()
+            .await
+            .expect("readd dev");
+        assert_eq!(readd_resp.status(), reqwest::StatusCode::OK);
     }
 
     #[test]
