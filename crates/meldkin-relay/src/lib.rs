@@ -11,8 +11,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::Request;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -121,11 +123,36 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/icon.png", get(serve_icon_png))
+        .route("/apple-touch-icon.png", get(serve_icon_png))
         .merge(oauth_router)
         .merge(hub_router)
         .merge(account_router)
         .merge(admin_router)
         .layer(middleware::from_fn(http_access_log))
+}
+
+const ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
+const ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/icon.png");
+
+async fn serve_favicon_ico() -> Response {
+    serve_icon_bytes(ICON_ICO_BYTES, "image/x-icon")
+}
+
+async fn serve_icon_png() -> Response {
+    serve_icon_bytes(ICON_PNG_BYTES, "image/png")
+}
+
+fn serve_icon_bytes(bytes: &'static [u8], content_type: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
 }
 
 async fn http_access_log(req: Request, next: Next) -> Response {

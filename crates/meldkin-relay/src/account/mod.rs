@@ -837,7 +837,7 @@ fn render_register_html(csrf_token: &str, next: &str, error_msg: Option<&str>) -
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Beta Registration</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Beta Registration</title>
 <style>{PORTAL_CSS}</style>
 </head>
 <body><div class="auth-wrap">
@@ -888,7 +888,7 @@ fn render_login_html(
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Sign In</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Sign In</title>
 <style>{PORTAL_CSS}</style>
 </head>
 <body><div class="auth-wrap">
@@ -923,7 +923,7 @@ fn render_pair_confirm_html(
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair Desktop Device</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Pair Desktop Device</title>
 <style>{PORTAL_CSS}</style>
 </head>
 <body><div class="auth-wrap">
@@ -950,7 +950,7 @@ fn render_pair_postback_html(callback: &str, pair_state: &str, raw_token: &str) 
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Completing Pairing</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Completing Pairing</title>
 <style>{PORTAL_CSS}</style>
 </head>
 <body><div class="auth-wrap">
@@ -1033,7 +1033,7 @@ fn render_account_html(
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Account</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Account</title>
 <style>{PORTAL_CSS}</style>
 </head>
 <body><div class="wrap">

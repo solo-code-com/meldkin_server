@@ -11,6 +11,7 @@ pub async fn protected_resource_metadata(State(state): State<OAuthState>) -> Jso
     let base = state.config.public_base_url.trim_end_matches('/');
     Json(json!({
         "resource": format!("{base}/mcp"),
+        "resource_name": "Meldkin",
         "authorization_servers": [base],
         "scopes_supported": ["mcp:read", "mcp:inbox"],
         "bearer_methods_supported": ["header"],
@@ -25,6 +26,7 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> J
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
+        "logo_uri": format!("{base}/icon.png"),
         "scopes_supported": ["mcp:read", "mcp:inbox"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
