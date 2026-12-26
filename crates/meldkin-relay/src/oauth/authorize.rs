@@ -571,6 +571,7 @@ mod tests {
             max_active_devices_per_user: 1,
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
+            admin_token: None,
         });
         let app = Router::new()
             .route("/oauth/authorize", get(get_authorize))

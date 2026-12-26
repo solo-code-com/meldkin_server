@@ -49,6 +49,7 @@ async fn spawn_test_relay(
         max_active_devices_per_user: 1,
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
+        admin_token: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -528,6 +529,7 @@ async fn anti_abuse_rate_limit_device_cap_and_idle_timeout() {
         max_active_devices_per_user: 1,
         ws_idle_timeout_secs: 1,
         beta_signup_enabled: true,
+        admin_token: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());

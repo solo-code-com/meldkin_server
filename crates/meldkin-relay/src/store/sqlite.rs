@@ -89,6 +89,62 @@ pub struct RefreshTokenRecord {
     pub allowed_roots: Vec<String>,
 }
 
+/// Aggregated MCP usage outcome for daily frequency reporting (metadata-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageOutcome {
+    Ok,
+    Offline,
+    RateLimited,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct InviteSummary {
+    pub label: String,
+    pub max_uses: i64,
+    pub used_count: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DailyUsageRow {
+    pub day_utc: String,
+    pub active_users: i64,
+    pub ok_count: i64,
+    pub offline_count: i64,
+    pub rate_limited_count: i64,
+    pub error_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserUsageRow {
+    pub email: String,
+    pub device_count: i64,
+    pub online_devices: i64,
+    pub ok_count_7d: i64,
+    pub offline_count_7d: i64,
+    pub rate_limited_count_7d: i64,
+    pub error_count_7d: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminStats {
+    pub total_users: i64,
+    pub total_devices: i64,
+    pub revoked_devices: i64,
+    pub online_devices: i64,
+    pub total_oauth_clients: i64,
+    pub dau_today: i64,
+    pub wau_7d: i64,
+    pub requests_today: i64,
+    pub requests_7d: i64,
+    pub invites: Vec<InviteSummary>,
+    pub daily_totals: Vec<DailyUsageRow>,
+    pub user_usage_7d: Vec<UserUsageRow>,
+}
+
 /// Thread-safe SQLite store for `meldkin-relay`.
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -171,6 +227,16 @@ impl SqliteStore {
                 expires_at INTEGER,
                 revoked_at INTEGER,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_usage_daily (
+                day_utc TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                ok_count INTEGER NOT NULL DEFAULT 0,
+                offline_count INTEGER NOT NULL DEFAULT 0,
+                rate_limited_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day_utc, user_id)
             );
             "#,
         )?;
@@ -523,6 +589,162 @@ impl SqliteStore {
         })
     }
 
+    /// Increments today's UTC usage counter for `user_id` (metadata-only, zero payload).
+    pub fn record_mcp_usage(&self, user_id: &str, outcome: UsageOutcome) -> Result<(), StoreError> {
+        let day_utc = day_utc_from_unix(now_unix_secs());
+        let (ok, off, rl, err) = match outcome {
+            UsageOutcome::Ok => (1_i64, 0, 0, 0),
+            UsageOutcome::Offline => (0, 1, 0, 0),
+            UsageOutcome::RateLimited => (0, 0, 1, 0),
+            UsageOutcome::Error => (0, 0, 0, 1),
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO mcp_usage_daily (day_utc, user_id, ok_count, offline_count, rate_limited_count, error_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(day_utc, user_id) DO UPDATE SET
+               ok_count = ok_count + excluded.ok_count,
+               offline_count = offline_count + excluded.offline_count,
+               rate_limited_count = rate_limited_count + excluded.rate_limited_count,
+               error_count = error_count + excluded.error_count",
+            params![day_utc, user_id, ok, off, rl, err],
+        )?;
+        Ok(())
+    }
+
+    /// Loads aggregate user, device, invite, and 7d/14d frequency metrics for `/admin`.
+    pub fn load_admin_stats(
+        &self,
+        online_keys: &[(String, String)],
+    ) -> Result<AdminStats, StoreError> {
+        let now = now_unix_secs();
+        let today = day_utc_from_unix(now);
+        let cutoff_7d = day_utc_from_unix(now.saturating_sub(6 * 86_400));
+        let cutoff_14d = day_utc_from_unix(now.saturating_sub(13 * 86_400));
+
+        let mut online_by_user: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::new();
+        for (uid, _) in online_keys {
+            *online_by_user.entry(uid.as_str()).or_insert(0) += 1;
+        }
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let total_users: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let total_devices: i64 =
+            conn.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))?;
+        let revoked_devices: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE revoked_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_oauth_clients: i64 =
+            conn.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+
+        let (dau_today, requests_today): (i64, i64) = conn.query_row(
+            "SELECT COUNT(DISTINCT user_id),
+                    COALESCE(SUM(ok_count + offline_count + rate_limited_count + error_count), 0)
+             FROM mcp_usage_daily WHERE day_utc = ?1",
+            params![today],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let (wau_7d, requests_7d): (i64, i64) = conn.query_row(
+            "SELECT COUNT(DISTINCT user_id),
+                    COALESCE(SUM(ok_count + offline_count + rate_limited_count + error_count), 0)
+             FROM mcp_usage_daily WHERE day_utc >= ?1",
+            params![cutoff_7d],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let mut inv_stmt = conn.prepare(
+            "SELECT label, max_uses, used_count, expires_at, revoked_at, created_at
+             FROM beta_invites ORDER BY created_at DESC LIMIT 50",
+        )?;
+        let invites = inv_stmt
+            .query_map([], |r| {
+                Ok(InviteSummary {
+                    label: r.get(0)?,
+                    max_uses: r.get(1)?,
+                    used_count: r.get(2)?,
+                    expires_at: r.get(3)?,
+                    revoked_at: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut day_stmt = conn.prepare(
+            "SELECT day_utc,
+                    COUNT(DISTINCT user_id),
+                    COALESCE(SUM(ok_count), 0),
+                    COALESCE(SUM(offline_count), 0),
+                    COALESCE(SUM(rate_limited_count), 0),
+                    COALESCE(SUM(error_count), 0)
+             FROM mcp_usage_daily
+             WHERE day_utc >= ?1
+             GROUP BY day_utc
+             ORDER BY day_utc DESC",
+        )?;
+        let daily_totals = day_stmt
+            .query_map(params![cutoff_14d], |r| {
+                Ok(DailyUsageRow {
+                    day_utc: r.get(0)?,
+                    active_users: r.get(1)?,
+                    ok_count: r.get(2)?,
+                    offline_count: r.get(3)?,
+                    rate_limited_count: r.get(4)?,
+                    error_count: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut user_stmt = conn.prepare(
+            "SELECT u.id, u.email,
+                    (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL),
+                    COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.ok_count ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.offline_count ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.rate_limited_count ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.error_count ELSE 0 END), 0)
+             FROM users u
+             LEFT JOIN mcp_usage_daily m ON m.user_id = u.id
+             GROUP BY u.id, u.email
+             ORDER BY (COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.ok_count + m.offline_count + m.rate_limited_count + m.error_count ELSE 0 END), 0)) DESC,
+                      u.created_at DESC
+             LIMIT 50",
+        )?;
+        let user_usage_7d = user_stmt
+            .query_map(params![cutoff_7d], |r| {
+                let uid: String = r.get(0)?;
+                let online_devices = online_by_user.get(uid.as_str()).copied().unwrap_or(0);
+                Ok(UserUsageRow {
+                    email: r.get(1)?,
+                    device_count: r.get(2)?,
+                    online_devices,
+                    ok_count_7d: r.get(3)?,
+                    offline_count_7d: r.get(4)?,
+                    rate_limited_count_7d: r.get(5)?,
+                    error_count_7d: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(AdminStats {
+            total_users,
+            total_devices,
+            revoked_devices,
+            online_devices: online_keys.len() as i64,
+            total_oauth_clients,
+            dau_today,
+            wau_7d,
+            requests_today,
+            requests_7d,
+            invites,
+            daily_totals,
+            user_usage_7d,
+        })
+    }
+
     /// Inserts a new refresh token (stored as SHA-256 hash).
     pub fn create_refresh_token(
         &self,
@@ -649,6 +871,20 @@ pub fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn day_utc_from_unix(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 #[cfg(test)]
@@ -799,5 +1035,50 @@ mod tests {
         assert!(store
             .register_user_with_invite("inv-beta", "new@example.com", "strongpass123")
             .is_ok());
+    }
+
+    #[test]
+    fn admin_stats_and_usage_frequency_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("relay.db")).expect("open");
+
+        let user = store
+            .create_user("owner@meldkin.dev", "strongpass123")
+            .expect("user");
+        store
+            .register_device("dev-1", &user.id, "Workstation", "tok-1")
+            .expect("dev");
+        store
+            .create_beta_invite("inv-admin", "batch-1", 5, Some(14))
+            .expect("invite");
+
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::Ok)
+            .expect("ok 1");
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::Ok)
+            .expect("ok 2");
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::Offline)
+            .expect("offline");
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::RateLimited)
+            .expect("rate_limited");
+
+        let stats = store
+            .load_admin_stats(&[(user.id.clone(), "dev-1".to_owned())])
+            .expect("stats");
+        assert_eq!(stats.total_users, 1);
+        assert_eq!(stats.total_devices, 1);
+        assert_eq!(stats.online_devices, 1);
+        assert_eq!(stats.dau_today, 1);
+        assert_eq!(stats.wau_7d, 1);
+        assert_eq!(stats.requests_today, 4);
+        assert_eq!(stats.requests_7d, 4);
+        assert_eq!(stats.invites.len(), 1);
+        assert_eq!(stats.user_usage_7d.len(), 1);
+        assert_eq!(stats.user_usage_7d[0].ok_count_7d, 2);
+        assert_eq!(stats.user_usage_7d[0].offline_count_7d, 1);
+        assert_eq!(stats.user_usage_7d[0].rate_limited_count_7d, 1);
     }
 }

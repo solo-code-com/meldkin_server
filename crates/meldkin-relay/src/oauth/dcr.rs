@@ -169,6 +169,7 @@ mod tests {
             max_active_devices_per_user: 1,
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
+            admin_token: None,
         });
         OAuthState { config: cfg, store }
     }
@@ -235,6 +236,7 @@ mod tests {
             max_active_devices_per_user: 1,
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
+            admin_token: None,
         };
         assert!(
             validate_redirect_uri("https://vertexaisearch.cloud.google.com/oauth/cb", &cfg).is_ok()

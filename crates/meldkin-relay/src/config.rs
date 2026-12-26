@@ -41,6 +41,7 @@ pub struct RelayConfig {
     pub max_active_devices_per_user: usize,
     pub ws_idle_timeout_secs: u64,
     pub beta_signup_enabled: bool,
+    pub admin_token: Option<String>,
 }
 
 impl RelayConfig {
@@ -107,6 +108,11 @@ impl RelayConfig {
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
 
+        let admin_token = std::env::var("MELDKIN_ADMIN_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             bind_addr,
             public_base_url,
@@ -118,6 +124,7 @@ impl RelayConfig {
             max_active_devices_per_user,
             ws_idle_timeout_secs,
             beta_signup_enabled,
+            admin_token,
         })
     }
 }
@@ -151,6 +158,7 @@ mod tests {
         );
         assert_eq!(cfg.ws_idle_timeout_secs, DEFAULT_WS_IDLE_TIMEOUT_SECS);
         assert!(cfg.beta_signup_enabled);
+        assert!(cfg.admin_token.is_none());
 
         match prev_secret {
             Some(v) => std::env::set_var("MELDKIN_JWT_SECRET", v),

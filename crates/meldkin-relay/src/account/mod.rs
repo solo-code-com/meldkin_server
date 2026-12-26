@@ -776,6 +776,7 @@ mod tests {
             max_active_devices_per_user: 1,
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: false,
+            admin_token: None,
         });
         let listener_disabled = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr_disabled = listener_disabled.local_addr().expect("addr");
@@ -827,6 +828,7 @@ mod tests {
             max_active_devices_per_user: 1,
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
+            admin_token: None,
         });
         let hub = RoutingHub::new();
         let app = build_router(cfg, store.clone(), hub.clone());

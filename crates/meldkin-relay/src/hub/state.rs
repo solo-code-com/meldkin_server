@@ -190,6 +190,12 @@ impl RoutingHub {
             .cloned()
     }
 
+    /// Returns all currently online `(user_id, device_id)` pairs in RAM.
+    pub fn online_connection_keys(&self) -> Vec<ConnectionKey> {
+        let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    }
+
     /// Records a pending MCP call if global and per-connection limits allow.
     pub fn try_insert_pending(
         &self,

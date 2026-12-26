@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::hub::state::PendingCall;
 use crate::hub::HubAppState;
 use crate::oauth::token::verify_access_token;
+use crate::store::sqlite::UsageOutcome;
 
 const MCP_REQUEST_TIMEOUT_MS: u64 = 20_000;
 
@@ -69,6 +70,9 @@ pub async fn mcp_http_handler(
         .rate_limiter
         .check_and_record(&claims.sub, state.config.rate_limit_per_min)
     {
+        let _ = state
+            .store
+            .record_mcp_usage(&claims.sub, UsageOutcome::RateLimited);
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(JsonRpcResponse::err(
@@ -86,6 +90,9 @@ pub async fn mcp_http_handler(
     let is_notification = payload.get("id").is_none();
 
     let Some(conn) = state.hub.get_connection(&claims.sub, &claims.dev) else {
+        let _ = state
+            .store
+            .record_mcp_usage(&claims.sub, UsageOutcome::Offline);
         return Json(JsonRpcResponse::err(
             rpc_id,
             JsonRpcError::device_offline("target desktop device is offline"),
@@ -156,25 +163,42 @@ pub async fn mcp_http_handler(
     let waited =
         tokio::time::timeout(Duration::from_millis(MCP_REQUEST_TIMEOUT_MS), reply_rx).await;
     match waited {
-        Ok(Ok(Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
+        Ok(Ok(Ok(Value::Null))) => {
+            let _ = state.store.record_mcp_usage(&claims.sub, UsageOutcome::Ok);
+            StatusCode::ACCEPTED.into_response()
+        }
         Ok(Ok(Ok(resp_payload))) => {
+            let _ = state.store.record_mcp_usage(&claims.sub, UsageOutcome::Ok);
             if is_notification {
                 StatusCode::ACCEPTED.into_response()
             } else {
                 Json(resp_payload).into_response()
             }
         }
-        Ok(Ok(Err((code, message)))) => Json(JsonRpcResponse::err(
-            rpc_id,
-            JsonRpcError::new(code, message),
-        ))
-        .into_response(),
-        Ok(Err(_)) => Json(JsonRpcResponse::err(
-            rpc_id,
-            JsonRpcError::new(ERR_INTERNAL_ERROR, "relay response channel closed"),
-        ))
-        .into_response(),
+        Ok(Ok(Err((code, message)))) => {
+            let _ = state
+                .store
+                .record_mcp_usage(&claims.sub, UsageOutcome::Error);
+            Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(code, message),
+            ))
+            .into_response()
+        }
+        Ok(Err(_)) => {
+            let _ = state
+                .store
+                .record_mcp_usage(&claims.sub, UsageOutcome::Error);
+            Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(ERR_INTERNAL_ERROR, "relay response channel closed"),
+            ))
+            .into_response()
+        }
         Err(_) => {
+            let _ = state
+                .store
+                .record_mcp_usage(&claims.sub, UsageOutcome::Error);
             state.hub.remove_pending(relay_req_id);
             Json(JsonRpcResponse::err(
                 rpc_id,

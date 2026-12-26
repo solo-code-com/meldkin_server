@@ -1,6 +1,7 @@
 //! Meldkin Cloud Relay library: configuration, SQLite store, OAuth 2.1, and RAM routing hub.
 
 pub mod account;
+pub mod admin;
 pub mod config;
 pub mod hub;
 pub mod oauth;
@@ -18,6 +19,10 @@ use axum::Router;
 use crate::account::{
     get_account, get_beta_register, get_login, post_beta_register, post_create_device, post_login,
     post_logout, post_revoke_device, AccountState,
+};
+use crate::admin::{
+    get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_login,
+    post_admin_logout, AdminState,
 };
 use crate::config::RelayConfig;
 use crate::hub::mcp_http::mcp_http_handler;
@@ -46,6 +51,12 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         rate_limiter: rate_limiter.clone(),
     };
     let account_state = AccountState {
+        config: Arc::clone(&config),
+        store: store.clone(),
+        hub: hub.clone(),
+        auth_limiter: rate_limiter.clone(),
+    };
+    let admin_state = AdminState {
         config,
         store,
         hub,
@@ -90,11 +101,19 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         )
         .with_state(account_state);
 
+    let admin_router = Router::new()
+        .route("/admin/login", get(get_admin_login).post(post_admin_login))
+        .route("/admin/logout", post(post_admin_logout))
+        .route("/admin", get(get_admin_dashboard))
+        .route("/admin/invites", post(post_admin_create_invite))
+        .with_state(admin_state);
+
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(oauth_router)
         .merge(hub_router)
         .merge(account_router)
+        .merge(admin_router)
         .layer(middleware::from_fn(http_access_log))
 }
 
