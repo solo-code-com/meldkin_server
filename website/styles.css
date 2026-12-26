@@ -94,6 +94,16 @@ code {
 .nav-links a { color: var(--muted); font-size: 14px; }
 .nav-links a:hover { color: var(--text); text-decoration: none; }
 
+.lang-select {
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border-s);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;

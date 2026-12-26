@@ -6,7 +6,8 @@
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     msg.className = 'waitlist-msg';
-    msg.textContent = 'Submitting request...';
+    const t = (k, fb) => (window.MeldkinI18n ? window.MeldkinI18n.t(k) : fb);
+    msg.textContent = t('wl_submitting', 'Submitting request...');
 
     const email = document.getElementById('wl-email').value.trim();
     const ai_client = document.getElementById('wl-client').value;
@@ -22,7 +23,7 @@
       if (!res.ok) {
         throw new Error(data.error || `Request failed (${res.status})`);
       }
-      msg.textContent = data.message || 'You are on the Beta waitlist.';
+      msg.textContent = data.message || t('wl_done', 'You are on the Beta waitlist.');
       form.reset();
     } catch (err) {
       msg.className = 'waitlist-msg err';
