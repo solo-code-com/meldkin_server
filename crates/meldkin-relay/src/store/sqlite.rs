@@ -355,6 +355,17 @@ impl SqliteStore {
         Ok(affected > 0)
     }
 
+    /// Reactivates a previously revoked device owned by `user_id` so its existing token works again.
+    pub fn reactivate_device(&self, user_id: &str, device_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let affected = conn.execute(
+            "UPDATE devices SET revoked_at = NULL
+             WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NOT NULL",
+            params![device_id, user_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Creates a new user with an Argon2id password hash.
     pub fn create_user(&self, email: &str, password: &str) -> Result<UserRecord, StoreError> {
         let id = Uuid::new_v4().to_string();

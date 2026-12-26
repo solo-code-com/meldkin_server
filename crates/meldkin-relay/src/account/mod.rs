@@ -294,6 +294,34 @@ pub async fn post_revoke_device(
     redirect_with_cookies("/account", &[])
 }
 
+/// `POST /account/devices/{device_id}/reactivate`
+pub async fn post_reactivate_device(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    AxumPath(device_id): AxumPath<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    if state.store.reactivate_device(&user_id, &device_id).is_err() {
+        return plain_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to reactivate device",
+        );
+    }
+    redirect_with_cookies("/account", &[])
+}
+
 fn render_account_page(
     state: &AccountState,
     user_id: &str,
@@ -681,7 +709,12 @@ fn render_account_html(
 </form>"#
             )
         } else {
-            "-".to_owned()
+            format!(
+                r#"<form method="post" action="/account/devices/{esc_id}/reactivate" style="display:inline">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <button type="submit" class="secondary">Reactivate</button>
+</form>"#
+            )
         };
         rows.push_str(&format!(
             "<tr><td>{esc_name}</td><td><code>{esc_id}</code></td><td>{status_pill}</td><td>{action}</td></tr>"
@@ -917,7 +950,7 @@ mod tests {
         // Revoke device -> WS closes immediately.
         let revoke_resp = client
             .post(format!("{base_url}/account/devices/beta-dev-1/revoke"))
-            .header("cookie", next_csrf_cookie)
+            .header("cookie", next_csrf_cookie.clone())
             .form(&[("csrf_token", revoke_csrf.as_str())])
             .send()
             .await
@@ -930,6 +963,51 @@ mod tests {
             .await
             .expect("ws must close promptly on revoke");
         assert!(next_frame.is_some() || next_frame.is_none());
+
+        // Cross-tenant reactivate must be a no-op.
+        assert!(!store
+            .reactivate_device("other-user", "beta-dev-1")
+            .expect("cross-tenant check"));
+
+        // Fetch /account -> Reactivate button is shown, then reactivate and reconnect WS.
+        let acct_after_revoke = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("acct after revoke");
+        assert_eq!(acct_after_revoke.status(), reqwest::StatusCode::OK);
+        let reactivate_csrf_cookie =
+            extract_cookie_pair(acct_after_revoke.headers(), CSRF_COOKIE_NAME);
+        let acct_rev_html = acct_after_revoke.text().await.expect("acct rev html");
+        assert!(acct_rev_html.contains("/account/devices/beta-dev-1/reactivate"));
+        let reactivate_csrf = extract_hidden_csrf(&acct_rev_html);
+
+        let reactivate_resp = client
+            .post(format!("{base_url}/account/devices/beta-dev-1/reactivate"))
+            .header("cookie", format!("{sess_cookie}; {reactivate_csrf_cookie}"))
+            .form(&[("csrf_token", reactivate_csrf.as_str())])
+            .send()
+            .await
+            .expect("reactivate");
+        assert_eq!(reactivate_resp.status(), reqwest::StatusCode::FOUND);
+
+        let mut ws_req2 = format!("ws://{addr}/ws/client")
+            .into_client_request()
+            .expect("ws req2");
+        ws_req2.headers_mut().insert(
+            AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {raw_dev_token}")).expect("auth"),
+        );
+        ws_req2.headers_mut().insert(
+            HeaderName::from_static("x-device-id"),
+            axum::http::HeaderValue::from_static("beta-dev-1"),
+        );
+        let (_ws_stream2, _) = connect_async(ws_req2)
+            .await
+            .expect("ws reconnect after reactivate");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(hub.get_connection(&beta_user_id, "beta-dev-1").is_some());
     }
 
     #[test]
