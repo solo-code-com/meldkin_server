@@ -1,3 +1,7 @@
 name = "meldkin-website"
 compatibility_date = "2026-01-01"
 pages_build_output_dir = "."
+
+[[kv_namespaces]]
+binding = "WAITLIST_KV"
+id = "6e7ca271200542389328743548127609"
