@@ -130,6 +130,40 @@ pub struct UserUsageRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct FeedbackItem {
+    pub id: String,
+    pub user_email: Option<String>,
+    pub device_id: Option<String>,
+    pub category: String,
+    pub title: String,
+    pub message: String,
+    pub app_version: String,
+    pub os: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewFeedbackInput {
+    pub user_id: Option<String>,
+    pub device_id: Option<String>,
+    pub ip_hash: String,
+    pub category: String,
+    pub title: String,
+    pub message: String,
+    pub content_hash: String,
+    pub app_version: String,
+    pub os: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackSubmitOutcome {
+    Created(String),
+    QuotaExceeded,
+    Duplicate,
+}
+
+#[derive(Debug, Clone)]
 pub struct AdminStats {
     pub total_users: i64,
     pub total_devices: i64,
@@ -140,9 +174,11 @@ pub struct AdminStats {
     pub wau_7d: i64,
     pub requests_today: i64,
     pub requests_7d: i64,
+    pub new_feedback_count: i64,
     pub invites: Vec<InviteSummary>,
     pub daily_totals: Vec<DailyUsageRow>,
     pub user_usage_7d: Vec<UserUsageRow>,
+    pub feedback_items: Vec<FeedbackItem>,
 }
 
 /// Thread-safe SQLite store for `meldkin-relay`.
@@ -238,6 +274,24 @@ impl SqliteStore {
                 error_count INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (day_utc, user_id)
             );
+
+            CREATE TABLE IF NOT EXISTS feedback_items (
+                id TEXT PRIMARY KEY,
+                user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                device_id TEXT,
+                ip_hash TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                app_version TEXT NOT NULL DEFAULT '',
+                os TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'new',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback_items(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback_items(user_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_feedback_ip_created ON feedback_items(ip_hash, created_at);
             "#,
         )?;
         Ok(())
@@ -816,6 +870,37 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let new_feedback_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM feedback_items WHERE status = 'new'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut fb_stmt = conn.prepare(
+            "SELECT f.id, u.email, f.device_id, f.category, f.title, f.message,
+                    f.app_version, f.os, f.status, f.created_at
+             FROM feedback_items f
+             LEFT JOIN users u ON u.id = f.user_id
+             ORDER BY f.created_at DESC
+             LIMIT 50",
+        )?;
+        let feedback_items = fb_stmt
+            .query_map([], |r| {
+                Ok(FeedbackItem {
+                    id: r.get(0)?,
+                    user_email: r.get(1)?,
+                    device_id: r.get(2)?,
+                    category: r.get(3)?,
+                    title: r.get(4)?,
+                    message: r.get(5)?,
+                    app_version: r.get(6)?,
+                    os: r.get(7)?,
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(AdminStats {
             total_users,
             total_devices,
@@ -826,10 +911,106 @@ impl SqliteStore {
             wau_7d,
             requests_today,
             requests_7d,
+            new_feedback_count,
             invites,
             daily_totals,
             user_usage_7d,
+            feedback_items,
         })
+    }
+
+    /// Atomically checks 24h anti-spam quota & duplicate content hash, then stores feedback.
+    pub fn submit_feedback_atomic(
+        &self,
+        input: &NewFeedbackInput,
+    ) -> Result<FeedbackSubmitOutcome, StoreError> {
+        let now = now_unix_secs();
+        let cutoff_24h = now - 86_400;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        if let Some(uid) = input.user_id.as_deref() {
+            let count_24h: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM feedback_items WHERE user_id = ?1 AND created_at >= ?2",
+                params![uid, cutoff_24h],
+                |r| r.get(0),
+            )?;
+            if count_24h >= 5 {
+                return Ok(FeedbackSubmitOutcome::QuotaExceeded);
+            }
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM feedback_items
+                     WHERE content_hash = ?1 AND (user_id = ?2 OR ip_hash = ?3) AND created_at >= ?4
+                     LIMIT 1",
+                    params![input.content_hash, uid, input.ip_hash, cutoff_24h],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if dup.is_some() {
+                return Ok(FeedbackSubmitOutcome::Duplicate);
+            }
+        } else {
+            let count_24h: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM feedback_items WHERE ip_hash = ?1 AND created_at >= ?2",
+                params![input.ip_hash, cutoff_24h],
+                |r| r.get(0),
+            )?;
+            if count_24h >= 3 {
+                return Ok(FeedbackSubmitOutcome::QuotaExceeded);
+            }
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM feedback_items
+                     WHERE content_hash = ?1 AND ip_hash = ?2 AND created_at >= ?3
+                     LIMIT 1",
+                    params![input.content_hash, input.ip_hash, cutoff_24h],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if dup.is_some() {
+                return Ok(FeedbackSubmitOutcome::Duplicate);
+            }
+        }
+
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO feedback_items
+             (id, user_id, device_id, ip_hash, category, title, message, content_hash, app_version, os, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'new', ?11)",
+            params![
+                id,
+                input.user_id,
+                input.device_id,
+                input.ip_hash,
+                input.category,
+                input.title,
+                input.message,
+                input.content_hash,
+                input.app_version,
+                input.os,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(FeedbackSubmitOutcome::Created(id))
+    }
+
+    /// Updates the status of a feedback item (`new`, `reviewed`, `resolved`).
+    pub fn update_feedback_status(&self, id: &str, status: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE feedback_items SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a feedback item by id.
+    pub fn delete_feedback(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute("DELETE FROM feedback_items WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
     }
 
     /// Inserts a new refresh token (stored as SHA-256 hash).
@@ -1167,5 +1348,74 @@ mod tests {
         assert_eq!(stats.user_usage_7d[0].ok_count_7d, 2);
         assert_eq!(stats.user_usage_7d[0].offline_count_7d, 1);
         assert_eq!(stats.user_usage_7d[0].rate_limited_count_7d, 1);
+        assert_eq!(stats.new_feedback_count, 0);
+    }
+
+    #[test]
+    fn feedback_quota_dedupe_and_admin_lifecycle_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("fb.db")).expect("open");
+        let user = store
+            .create_user("fb@meldkin.dev", "strongpass123")
+            .expect("user");
+
+        let make_input = |i: usize, hash: &str| NewFeedbackInput {
+            user_id: Some(user.id.clone()),
+            device_id: Some("dev-1".to_owned()),
+            ip_hash: "ip-hash-1".to_owned(),
+            category: "feature".to_owned(),
+            title: format!("Feature request {i}"),
+            message: format!("Detailed description for item {i}"),
+            content_hash: hash.to_owned(),
+            app_version: "0.1.4".to_owned(),
+            os: "windows".to_owned(),
+        };
+
+        let FeedbackSubmitOutcome::Created(id1) = store
+            .submit_feedback_atomic(&make_input(1, "hash-1"))
+            .expect("submit 1")
+        else {
+            panic!("expected Created");
+        };
+
+        // Duplicate content hash within 24h is rejected.
+        assert_eq!(
+            store
+                .submit_feedback_atomic(&make_input(1, "hash-1"))
+                .expect("dup"),
+            FeedbackSubmitOutcome::Duplicate
+        );
+
+        // Authenticated user quota is 5 items per 24h.
+        for i in 2..=5 {
+            assert!(matches!(
+                store
+                    .submit_feedback_atomic(&make_input(i, &format!("hash-{i}")))
+                    .expect("submit"),
+                FeedbackSubmitOutcome::Created(_)
+            ));
+        }
+        assert_eq!(
+            store
+                .submit_feedback_atomic(&make_input(6, "hash-6"))
+                .expect("quota"),
+            FeedbackSubmitOutcome::QuotaExceeded
+        );
+
+        let stats = store.load_admin_stats(&[]).expect("stats");
+        assert_eq!(stats.new_feedback_count, 5);
+        assert_eq!(stats.feedback_items.len(), 5);
+        assert_eq!(
+            stats.feedback_items[0].user_email.as_deref(),
+            Some("fb@meldkin.dev")
+        );
+
+        assert!(store.update_feedback_status(&id1, "resolved").expect("upd"));
+        let stats2 = store.load_admin_stats(&[]).expect("stats2");
+        assert_eq!(stats2.new_feedback_count, 4);
+
+        assert!(store.delete_feedback(&id1).expect("del"));
+        let stats3 = store.load_admin_stats(&[]).expect("stats3");
+        assert_eq!(stats3.feedback_items.len(), 4);
     }
 }

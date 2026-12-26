@@ -3,6 +3,7 @@
 pub mod account;
 pub mod admin;
 pub mod config;
+pub mod feedback;
 pub mod hub;
 pub mod oauth;
 pub mod store;
@@ -24,10 +25,11 @@ use crate::account::{
     post_revoke_device, AccountState,
 };
 use crate::admin::{
-    get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_login,
-    post_admin_logout, AdminState,
+    get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_delete_feedback,
+    post_admin_feedback_status, post_admin_login, post_admin_logout, AdminState,
 };
 use crate::config::RelayConfig;
+use crate::feedback::{post_feedback, FeedbackState};
 use crate::hub::mcp_http::mcp_http_handler;
 use crate::hub::rate_limit::RateLimiter;
 use crate::hub::state::RoutingHub;
@@ -59,6 +61,11 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         store: store.clone(),
         hub: hub.clone(),
         auth_limiter: rate_limiter.clone(),
+    };
+    let feedback_state = FeedbackState {
+        config: Arc::clone(&config),
+        store: store.clone(),
+        limiter: rate_limiter.clone(),
     };
     let admin_state = AdminState {
         config,
@@ -114,11 +121,23 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         )
         .with_state(account_state);
 
+    let feedback_router = Router::new()
+        .route("/api/feedback", post(post_feedback))
+        .with_state(feedback_state);
+
     let admin_router = Router::new()
         .route("/admin/login", get(get_admin_login).post(post_admin_login))
         .route("/admin/logout", post(post_admin_logout))
         .route("/admin", get(get_admin_dashboard))
         .route("/admin/invites", post(post_admin_create_invite))
+        .route(
+            "/admin/feedback/{id}/status",
+            post(post_admin_feedback_status),
+        )
+        .route(
+            "/admin/feedback/{id}/delete",
+            post(post_admin_delete_feedback),
+        )
         .with_state(admin_state);
 
     Router::new()
@@ -129,6 +148,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .merge(oauth_router)
         .merge(hub_router)
         .merge(account_router)
+        .merge(feedback_router)
         .merge(admin_router)
         .layer(middleware::from_fn(http_access_log))
 }

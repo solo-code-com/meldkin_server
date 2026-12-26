@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER,
     SET_COOKIE, X_FRAME_OPTIONS,
@@ -58,6 +58,13 @@ pub struct CreateInviteForm {
     pub max_uses: i64,
     #[serde(default = "default_ttl_days")]
     pub ttl_days: i64,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FeedbackStatusForm {
+    pub status: String,
     #[serde(default)]
     pub csrf_token: String,
 }
@@ -219,6 +226,72 @@ pub async fn post_admin_create_invite(
         None,
     )
     .await
+}
+
+/// `POST /admin/feedback/{id}/status`
+pub async fn post_admin_feedback_status(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<FeedbackStatusForm>,
+) -> Response {
+    if admin_enabled(&state.config).is_none() {
+        return not_found_no_store();
+    }
+    if !verify_admin_session(&state.config, &headers) {
+        return redirect_no_store("/admin/login");
+    }
+    if !verify_csrf_cookie(&state.config, &headers, "admin", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid CSRF token");
+    }
+    let next_status = form.status.trim();
+    if !matches!(next_status, "new" | "reviewed" | "resolved") {
+        return render_admin_page(
+            &state,
+            StatusCode::BAD_REQUEST,
+            None,
+            Some("Invalid feedback status."),
+        )
+        .await;
+    }
+    if let Err(err) = state.store.update_feedback_status(&id, next_status) {
+        return render_admin_page(
+            &state,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            Some(&format!("Failed to update feedback status: {err}")),
+        )
+        .await;
+    }
+    redirect_no_store("/admin")
+}
+
+/// `POST /admin/feedback/{id}/delete`
+pub async fn post_admin_delete_feedback(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<AdminCsrfForm>,
+) -> Response {
+    if admin_enabled(&state.config).is_none() {
+        return not_found_no_store();
+    }
+    if !verify_admin_session(&state.config, &headers) {
+        return redirect_no_store("/admin/login");
+    }
+    if !verify_csrf_cookie(&state.config, &headers, "admin", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid CSRF token");
+    }
+    if let Err(err) = state.store.delete_feedback(&id) {
+        return render_admin_page(
+            &state,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            Some(&format!("Failed to delete feedback: {err}")),
+        )
+        .await;
+    }
+    redirect_no_store("/admin")
 }
 
 async fn render_admin_page(
@@ -610,6 +683,69 @@ fn render_admin_html(
         inv_rows.push_str(r#"<tr><td colspan="3">No beta invites created yet.</td></tr>"#);
     }
 
+    let mut fb_rows = String::new();
+    for fb in &stats.feedback_items {
+        let esc_id = html_escape(&fb.id);
+        let esc_cat = html_escape(&fb.category);
+        let esc_title = html_escape(&fb.title);
+        let esc_msg = html_escape(&fb.message);
+        let esc_who = fb
+            .user_email
+            .as_deref()
+            .map(html_escape)
+            .unwrap_or_else(|| "anonymous".to_owned());
+        let esc_meta = html_escape(&format!(
+            "{} / {}",
+            if fb.app_version.is_empty() {
+                "-"
+            } else {
+                &fb.app_version
+            },
+            if fb.os.is_empty() { "-" } else { &fb.os }
+        ));
+        let status_pill = match fb.status.as_str() {
+            "resolved" => r#"<span class="pill on">resolved</span>"#,
+            "reviewed" => r#"<span class="pill">reviewed</span>"#,
+            _ => {
+                r#"<span class="pill" style="color:#fbbf24;border-color:rgba(251,191,36,.35)">new</span>"#
+            }
+        };
+        let cat_pill = if fb.category == "bug" {
+            r#"<span class="pill" style="color:#fca5a5;border-color:rgba(239,68,68,.35)">bug</span>"#.to_owned()
+        } else {
+            format!(r#"<span class="pill">{esc_cat}</span>"#)
+        };
+        fb_rows.push_str(&format!(
+            r#"<tr>
+  <td>{cat_pill}<br><span class="kpi-sub">{esc_meta}</span></td>
+  <td><strong>{esc_title}</strong><div class="kpi-sub" style="white-space:pre-wrap;margin-top:4px;max-width:460px">{esc_msg}</div></td>
+  <td>{esc_who}</td>
+  <td>{status_pill}</td>
+  <td>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <form method="post" action="/admin/feedback/{esc_id}/status" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{esc_csrf}">
+        <input type="hidden" name="status" value="reviewed">
+        <button type="submit" class="secondary" style="padding:4px 8px;font-size:11px">Review</button>
+      </form>
+      <form method="post" action="/admin/feedback/{esc_id}/status" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{esc_csrf}">
+        <input type="hidden" name="status" value="resolved">
+        <button type="submit" style="padding:4px 8px;font-size:11px">Resolve</button>
+      </form>
+      <form method="post" action="/admin/feedback/{esc_id}/delete" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{esc_csrf}">
+        <button type="submit" class="secondary" style="padding:4px 8px;font-size:11px;color:#fca5a5">Delete</button>
+      </form>
+    </div>
+  </td>
+</tr>"#
+        ));
+    }
+    if fb_rows.is_empty() {
+        fb_rows.push_str(r#"<tr><td colspan="5">No feedback submitted yet.</td></tr>"#);
+    }
+
     let active_devices = stats.total_devices - stats.revoked_devices;
     format!(
         r#"<!DOCTYPE html>
@@ -653,6 +789,11 @@ fn render_admin_html(
 </div>
 
 <div class="card">
+  <h3>User Feedback &amp; Bug Reports ({} new)</h3>
+  <table><thead><tr><th>Type / Client</th><th>Title &amp; Message</th><th>User</th><th>Status</th><th>Actions</th></tr></thead><tbody>{fb_rows}</tbody></table>
+</div>
+
+<div class="card">
   <h3>Beta Invites</h3>
   <table><thead><tr><th>Label</th><th>Used / Max</th><th>Status</th></tr></thead><tbody>{inv_rows}</tbody></table>
 </div>
@@ -666,6 +807,7 @@ fn render_admin_html(
         stats.wau_7d,
         stats.requests_today,
         stats.requests_7d,
+        stats.new_feedback_count,
     )
 }
 
@@ -853,5 +995,129 @@ mod tests {
         )
         .expect("utf8");
         assert!(inv_html.contains("mk_inv_"));
+    }
+
+    #[tokio::test]
+    async fn admin_escapes_and_manages_feedback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("admin_fb.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        let hub = RoutingHub::new();
+
+        let crate::store::sqlite::FeedbackSubmitOutcome::Created(fb_id) = store
+            .submit_feedback_atomic(&crate::store::sqlite::NewFeedbackInput {
+                user_id: None,
+                device_id: None,
+                ip_hash: "ip-1".to_owned(),
+                category: "bug".to_owned(),
+                title: "<script>alert(1)</script>".to_owned(),
+                message: "Details with <b>html</b> payload".to_owned(),
+                content_hash: "hash-xss".to_owned(),
+                app_version: "0.1.4".to_owned(),
+                os: "windows".to_owned(),
+            })
+            .expect("submit")
+        else {
+            panic!("expected Created");
+        };
+
+        let app = build_router(
+            make_config(db_path, Some("admin-tok-fb")),
+            store.clone(),
+            hub,
+        );
+
+        let login_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csrf_cookie = extract_cookie_header(&login_page);
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let csrf = extract_hidden_csrf(&login_html);
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-tok-fb&csrf_token={csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session_cookie = extract_cookie_header(&login_res);
+
+        let dash = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(COOKIE, &session_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dash_csrf_cookie = extract_cookie_header(&dash);
+        let dash_html = String::from_utf8(
+            to_bytes(dash.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!dash_html.contains("<script>alert(1)</script>"));
+        assert!(dash_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        let dash_csrf = extract_hidden_csrf(&dash_html);
+
+        let resolve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/feedback/{fb_id}/status"))
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "status=resolved&csrf_token={dash_csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolve_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(store.load_admin_stats(&[]).unwrap().new_feedback_count, 0);
+
+        let del_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/feedback/{fb_id}/delete"))
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(store.load_admin_stats(&[]).unwrap().feedback_items.len(), 0);
     }
 }

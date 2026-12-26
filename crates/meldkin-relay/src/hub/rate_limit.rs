@@ -4,6 +4,30 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::http::HeaderMap;
+
+/// Extracts client IP behind Cloudflare Tunnel (`CF-Connecting-IP` -> `X-Forwarded-For` -> `"unknown"`).
+pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_owned();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_owned();
+    }
+    "unknown".to_owned()
+}
+
 const WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 10_000;
 
