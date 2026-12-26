@@ -171,7 +171,11 @@ mod tests {
             beta_signup_enabled: true,
             admin_token: None,
         });
-        OAuthState { config: cfg, store }
+        OAuthState {
+            config: cfg,
+            store,
+            hub: crate::hub::state::RoutingHub::new(),
+        }
     }
 
     #[tokio::test]

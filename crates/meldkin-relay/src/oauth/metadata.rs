@@ -63,7 +63,11 @@ mod tests {
             beta_signup_enabled: true,
             admin_token: None,
         });
-        let state = OAuthState { config: cfg, store };
+        let state = OAuthState {
+            config: cfg,
+            store,
+            hub: crate::hub::state::RoutingHub::new(),
+        };
         let app = Router::new()
             .route(
                 "/.well-known/oauth-protected-resource",

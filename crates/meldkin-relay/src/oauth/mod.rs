@@ -8,6 +8,7 @@ pub mod token;
 use std::sync::Arc;
 
 use crate::config::RelayConfig;
+use crate::hub::state::RoutingHub;
 use crate::store::sqlite::SqliteStore;
 
 /// Shared state for OAuth HTTP handlers.
@@ -15,4 +16,5 @@ use crate::store::sqlite::SqliteStore;
 pub struct OAuthState {
     pub config: Arc<RelayConfig>,
     pub store: SqliteStore,
+    pub hub: RoutingHub,
 }

@@ -423,6 +423,68 @@ impl SqliteStore {
         })
     }
 
+    /// Looks up a user by ID (used when a verified session cookie is present).
+    pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT id, email FROM users WHERE id = ?1",
+            params![user_id],
+            |r| {
+                Ok(UserRecord {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Registers a device for `user_id`, or rotates its token & clears `revoked_at` if already owned by `user_id`.
+    pub fn upsert_and_rotate_device(
+        &self,
+        device_id: &str,
+        user_id: &str,
+        name: &str,
+        raw_device_token: &str,
+    ) -> Result<DeviceRecord, StoreError> {
+        let token_hash = sha256_hex(raw_device_token);
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        let existing_owner: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM devices WHERE id = ?1",
+                params![device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        match existing_owner {
+            Some(owner) if owner == user_id => {
+                tx.execute(
+                    "UPDATE devices SET name = ?1, token_hash = ?2, revoked_at = NULL
+                     WHERE id = ?3 AND user_id = ?4",
+                    params![name, token_hash, device_id, user_id],
+                )?;
+            }
+            Some(_) => return Err(StoreError::InvalidCredential),
+            None => {
+                tx.execute(
+                    "INSERT INTO devices (id, user_id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![device_id, user_id, name, token_hash, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(DeviceRecord {
+            id: device_id.to_owned(),
+            user_id: user_id.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
     /// Registers a device for `user_id`, storing only the SHA-256 hash of `raw_device_token`.
     pub fn register_device(
         &self,

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
+use crate::account::verify_session_cookie;
 use crate::oauth::OAuthState;
 use crate::store::sqlite::{now_unix_secs, AuthCodeInput, DeviceRecord};
 
@@ -47,7 +48,9 @@ pub struct AuthorizeForm {
     pub code_challenge_method: String,
     #[serde(default)]
     pub csrf_token: String,
+    #[serde(default)]
     pub email: String,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub device_id: String,
@@ -59,6 +62,7 @@ pub struct AuthorizeForm {
 /// and renders the hardened HTML login + consent screen.
 pub async fn get_authorize(
     State(state): State<OAuthState>,
+    headers: HeaderMap,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
     if q.response_type != "code" {
@@ -92,6 +96,20 @@ pub async fn get_authorize(
         &q.redirect_uri,
         &q.code_challenge,
     );
+    let (logged_in_email, devices, online_ids) =
+        if let Some(uid) = verify_session_cookie(&headers, &state.config.jwt_secret) {
+            if let Ok(Some(user)) = state.store.get_user_by_id(&uid) {
+                let mut devs = state.store.list_user_devices(&user.id).unwrap_or_default();
+                let online = state.hub.list_online_device_ids(&user.id);
+                sort_devices_online_first(&mut devs, &online);
+                (Some(user.email), devs, online)
+            } else {
+                (None, Vec::new(), std::collections::HashSet::new())
+            }
+        } else {
+            (None, Vec::new(), std::collections::HashSet::new())
+        };
+
     let html = render_consent_html(
         &client.client_id,
         &client.client_name,
@@ -100,7 +118,9 @@ pub async fn get_authorize(
         &state_param,
         &q.code_challenge,
         &csrf_token,
-        &[],
+        &devices,
+        &online_ids,
+        logged_in_email.as_deref(),
         None,
     );
     html_response_with_cookie(StatusCode::OK, html, Some(&cookie_header))
@@ -145,37 +165,48 @@ pub async fn post_authorize(
         );
     }
 
-    let store_clone = state.store.clone();
-    let email = form.email.clone();
-    let password = form.password.clone();
-    let auth_res =
-        tokio::task::spawn_blocking(move || store_clone.authenticate_user(&email, &password)).await;
+    let session_user = verify_session_cookie(&headers, &state.config.jwt_secret)
+        .and_then(|uid| state.store.get_user_by_id(&uid).ok().flatten());
 
-    let user = match auth_res {
-        Ok(Ok(u)) => u,
-        Ok(Err(_)) => {
-            let html = render_consent_html(
-                &client.client_id,
-                &client.client_name,
-                &form.redirect_uri,
-                &normalize_scopes(&form.scope),
-                &form.state,
-                &form.code_challenge,
-                &form.csrf_token,
-                &[],
-                Some("Invalid email or password."),
-            );
-            return html_response_with_cookie(StatusCode::UNAUTHORIZED, html, None);
-        }
-        Err(_) => {
-            return plain_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "authentication task failed",
-            );
+    let user = if let Some(u) = session_user {
+        u
+    } else {
+        let store_clone = state.store.clone();
+        let email = form.email.clone();
+        let password = form.password.clone();
+        let auth_res =
+            tokio::task::spawn_blocking(move || store_clone.authenticate_user(&email, &password))
+                .await;
+
+        match auth_res {
+            Ok(Ok(u)) => u,
+            Ok(Err(_)) => {
+                let empty_online = std::collections::HashSet::new();
+                let html = render_consent_html(
+                    &client.client_id,
+                    &client.client_name,
+                    &form.redirect_uri,
+                    &normalize_scopes(&form.scope),
+                    &form.state,
+                    &form.code_challenge,
+                    &form.csrf_token,
+                    &[],
+                    &empty_online,
+                    None,
+                    Some("Invalid email or password."),
+                );
+                return html_response_with_cookie(StatusCode::UNAUTHORIZED, html, None);
+            }
+            Err(_) => {
+                return plain_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "authentication task failed",
+                );
+            }
         }
     };
 
-    let Ok(devices) = state.store.list_user_devices(&user.id) else {
+    let Ok(mut devices) = state.store.list_user_devices(&user.id) else {
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load devices");
     };
     if devices.is_empty() {
@@ -184,6 +215,8 @@ pub async fn post_authorize(
             "no active devices registered for this user",
         );
     }
+    let online_ids = state.hub.list_online_device_ids(&user.id);
+    sort_devices_online_first(&mut devices, &online_ids);
 
     let selected_device_id = if form.device_id.trim().is_empty() {
         if devices.len() == 1 {
@@ -198,6 +231,8 @@ pub async fn post_authorize(
                 &form.code_challenge,
                 &form.csrf_token,
                 &devices,
+                &online_ids,
+                Some(&user.email),
                 Some("Select a target device to authorize."),
             );
             return html_response_with_cookie(StatusCode::OK, html, None);
@@ -285,6 +320,13 @@ fn generate_random_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn sort_devices_online_first(
+    devices: &mut [DeviceRecord],
+    online_ids: &std::collections::HashSet<String>,
+) {
+    devices.sort_by_key(|d| usize::from(!online_ids.contains(&d.id)));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_consent_html(
     client_id: &str,
@@ -295,6 +337,8 @@ fn render_consent_html(
     code_challenge: &str,
     csrf_token: &str,
     devices: &[DeviceRecord],
+    online_ids: &std::collections::HashSet<String>,
+    logged_in_email: Option<&str>,
     error_msg: Option<&str>,
 ) -> String {
     let esc_client_id = html_escape(client_id);
@@ -309,6 +353,14 @@ fn render_consent_html(
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
         .unwrap_or_default();
 
+    let auth_fields = if let Some(email) = logged_in_email {
+        format!(r#"<p>Signed in as <code>{}</code></p>"#, html_escape(email))
+    } else {
+        r#"<label>Email<input type="email" name="email" required></label>
+        <label>Password<input type="password" name="password" required></label>"#
+            .to_owned()
+    };
+
     let device_field = if devices.is_empty() {
         r#"<label>Device ID (optional if you have one device)
           <input type="text" name="device_id" placeholder="Device ID">
@@ -317,10 +369,16 @@ fn render_consent_html(
     } else {
         let mut opts = String::new();
         for d in devices {
+            let status_tag = if online_ids.contains(&d.id) {
+                "Online"
+            } else {
+                "Offline"
+            };
             opts.push_str(&format!(
-                r#"<option value="{}">{} ({})</option>"#,
+                r#"<option value="{}">{} [{}] ({})</option>"#,
                 html_escape(&d.id),
                 html_escape(&d.name),
+                status_tag,
                 html_escape(&d.id)
             ));
         }
@@ -367,8 +425,7 @@ fn render_consent_html(
         <input type="hidden" name="code_challenge" value="{esc_challenge}">
         <input type="hidden" name="code_challenge_method" value="S256">
         <input type="hidden" name="csrf_token" value="{esc_csrf}">
-        <label>Email<input type="email" name="email" required></label>
-        <label>Password<input type="password" name="password" required></label>
+        {auth_fields}
         {device_field}
         <label>Scopes (space-separated)<input type="text" name="scope" value="{esc_scope}"></label>
         <label>Allowed Roots (optional, comma-separated)<input type="text" name="allowed_roots" placeholder="Leave blank for all roots"></label>
@@ -575,7 +632,11 @@ mod tests {
         });
         let app = Router::new()
             .route("/oauth/authorize", get(get_authorize))
-            .with_state(OAuthState { config: cfg, store });
+            .with_state(OAuthState {
+                config: cfg,
+                store,
+                hub: crate::hub::state::RoutingHub::new(),
+            });
 
         let req = Request::builder()
             .uri("/oauth/authorize?response_type=code&client_id=c1&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb&state=%22%3E%3Csvg%2Fonload%3Dalert(1)%3E&code_challenge=abc&code_challenge_method=S256")

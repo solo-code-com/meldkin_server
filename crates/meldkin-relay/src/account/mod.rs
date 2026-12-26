@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER,
     SET_COOKIE, X_FRAME_OPTIONS,
@@ -16,6 +16,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use url::Url;
 use uuid::Uuid;
 
 use crate::config::RelayConfig;
@@ -41,18 +42,46 @@ pub struct AccountState {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct NextQuery {
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct BetaRegisterForm {
     pub invite_code: String,
     pub email: String,
     pub password: String,
     #[serde(default)]
     pub csrf_token: String,
+    #[serde(default)]
+    pub next: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct LoginForm {
     pub email: String,
     pub password: String,
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub next: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PairQuery {
+    pub device_id: String,
+    pub device_name: String,
+    pub callback: String,
+    pub state: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PairForm {
+    pub device_id: String,
+    pub device_name: String,
+    pub callback: String,
+    pub state: String,
     #[serde(default)]
     pub csrf_token: String,
 }
@@ -73,12 +102,16 @@ pub struct CreateDeviceForm {
 }
 
 /// `GET /beta/register`
-pub async fn get_beta_register(State(state): State<AccountState>) -> Response {
+pub async fn get_beta_register(
+    State(state): State<AccountState>,
+    Query(q): Query<NextQuery>,
+) -> Response {
     if !state.config.beta_signup_enabled {
         return plain_no_store(StatusCode::FORBIDDEN, "beta signup is currently disabled");
     }
+    let next = sanitize_next_path(q.next.as_deref().unwrap_or("/account"));
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "anon");
-    let html = render_register_html(&csrf_token, None);
+    let html = render_register_html(&csrf_token, next, None);
     html_response(StatusCode::OK, html, &[csrf_cookie])
 }
 
@@ -91,6 +124,7 @@ pub async fn post_beta_register(
     if !state.config.beta_signup_enabled {
         return plain_no_store(StatusCode::FORBIDDEN, "beta signup is currently disabled");
     }
+    let next = sanitize_next_path(&form.next).to_owned();
 
     if !verify_csrf_cookie(&headers, &state.config.jwt_secret, "anon", &form.csrf_token) {
         return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
@@ -103,6 +137,7 @@ pub async fn post_beta_register(
     if form.password.len() < MIN_PASSWORD_LEN {
         let html = render_register_html(
             &form.csrf_token,
+            &next,
             Some("Password must be at least 10 characters."),
         );
         return html_response(StatusCode::BAD_REQUEST, html, &[]);
@@ -120,11 +155,12 @@ pub async fn post_beta_register(
     match res {
         Ok(Ok(user)) => {
             let session_cookie = issue_session_cookie(&state.config, &user.id);
-            redirect_with_cookies("/account", &[session_cookie])
+            redirect_with_cookies(&next, &[session_cookie])
         }
         Ok(Err(_)) => {
             let html = render_register_html(
                 &form.csrf_token,
+                &next,
                 Some("Invalid, expired, or exhausted invite code, or email already registered."),
             );
             html_response(StatusCode::BAD_REQUEST, html, &[])
@@ -137,9 +173,10 @@ pub async fn post_beta_register(
 }
 
 /// `GET /account/login`
-pub async fn get_login(State(state): State<AccountState>) -> Response {
+pub async fn get_login(State(state): State<AccountState>, Query(q): Query<NextQuery>) -> Response {
+    let next = sanitize_next_path(q.next.as_deref().unwrap_or("/account"));
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "anon");
-    let html = render_login_html(&csrf_token, None, state.config.beta_signup_enabled);
+    let html = render_login_html(&csrf_token, next, None, state.config.beta_signup_enabled);
     html_response(StatusCode::OK, html, &[csrf_cookie])
 }
 
@@ -152,6 +189,7 @@ pub async fn post_login(
     if !verify_csrf_cookie(&headers, &state.config.jwt_secret, "anon", &form.csrf_token) {
         return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
     }
+    let next = sanitize_next_path(&form.next).to_owned();
 
     if let Err(retry_after) = check_auth_rate_limits(&state.auth_limiter, &headers, &form.email) {
         return too_many_requests_html(retry_after);
@@ -166,11 +204,12 @@ pub async fn post_login(
     match res {
         Ok(Ok(user)) => {
             let session_cookie = issue_session_cookie(&state.config, &user.id);
-            redirect_with_cookies("/account", &[session_cookie])
+            redirect_with_cookies(&next, &[session_cookie])
         }
         Ok(Err(_)) => {
             let html = render_login_html(
                 &form.csrf_token,
+                &next,
                 Some("Invalid email or password."),
                 state.config.beta_signup_enabled,
             );
@@ -351,6 +390,138 @@ pub async fn post_delete_device(
     redirect_with_cookies("/account", &[])
 }
 
+/// `GET /account/pair`: 1-click pairing entry point opened by `meldkin-desktop`.
+pub async fn get_pair(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Query(q): Query<PairQuery>,
+) -> Response {
+    if let Err(msg) = validate_pair_params(&q.device_id, &q.device_name, &q.callback, &q.state) {
+        return plain_no_store(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        let mut pair_url = Url::parse("https://local.invalid/account/pair").expect("valid base");
+        pair_url
+            .query_pairs_mut()
+            .append_pair("device_id", q.device_id.trim())
+            .append_pair("device_name", q.device_name.trim())
+            .append_pair("callback", q.callback.trim())
+            .append_pair("state", q.state.trim());
+        let next_path = format!("/account/pair?{}", pair_url.query().unwrap_or_default());
+        let mut login_url = Url::parse("https://local.invalid/account/login").expect("valid base");
+        login_url.query_pairs_mut().append_pair("next", &next_path);
+        let target = format!("/account/login?{}", login_url.query().unwrap_or_default());
+        return redirect_with_cookies(&target, &[]);
+    };
+
+    let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
+    let html = render_pair_confirm_html(
+        q.device_id.trim(),
+        q.device_name.trim(),
+        q.callback.trim(),
+        q.state.trim(),
+        &csrf_token,
+    );
+    html_response(StatusCode::OK, html, &[csrf_cookie])
+}
+
+/// `POST /account/pair`: upserts/rotates the device token and posts it back to `127.0.0.1:<port>/pair/callback`.
+pub async fn post_pair(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<PairForm>,
+) -> Response {
+    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+        return redirect_with_cookies("/account/login", &[]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+    if let Err(msg) = validate_pair_params(
+        &form.device_id,
+        &form.device_name,
+        &form.callback,
+        &form.state,
+    ) {
+        return plain_no_store(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let device_id = form.device_id.trim();
+    let device_name = form.device_name.trim();
+    let raw_token = generate_hex_token(32);
+
+    if state
+        .store
+        .upsert_and_rotate_device(device_id, &user_id, device_name, &raw_token)
+        .is_err()
+    {
+        return plain_no_store(
+            StatusCode::CONFLICT,
+            "failed to pair device (device_id belongs to another account)",
+        );
+    }
+    state.hub.disconnect_device(&user_id, device_id);
+
+    let html = render_pair_postback_html(form.callback.trim(), form.state.trim(), &raw_token);
+    html_response(StatusCode::OK, html, &[])
+}
+
+fn validate_pair_params(
+    device_id: &str,
+    device_name: &str,
+    callback: &str,
+    pair_state: &str,
+) -> Result<(), &'static str> {
+    let id = device_id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid device_id");
+    }
+    let name = device_name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err("device_name must be 1..=64 chars");
+    }
+    let st = pair_state.trim();
+    if st.len() < 16 || st.len() > 128 || !st.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("invalid state");
+    }
+    if !is_valid_pair_callback(callback.trim()) {
+        return Err("callback must be http://127.0.0.1:<port>/pair/callback or localhost");
+    }
+    Ok(())
+}
+
+fn is_valid_pair_callback(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port().is_some()
+        && url.path() == "/pair/callback"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn sanitize_next_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "/account" || trimmed.starts_with("/account/pair?") {
+        trimmed
+    } else {
+        "/account"
+    }
+}
+
 fn render_account_page(
     state: &AccountState,
     user_id: &str,
@@ -417,7 +588,7 @@ fn clear_session_cookie(config: &RelayConfig) -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
 }
 
-fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<String> {
+pub(crate) fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<String> {
     let raw = extract_cookie(headers, SESSION_COOKIE_NAME)?;
     let mut parts = raw.splitn(3, '.');
     let (user_id, exp_str, sig) = (parts.next()?, parts.next()?, parts.next()?);
@@ -632,11 +803,23 @@ th{color:var(--muted);font-size:12px;font-weight:500}
 
 const LOGO_SVG: &str = r#"<div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5l8 7 8-7v14"/></svg></div>"#;
 
-fn render_register_html(csrf_token: &str, error_msg: Option<&str>) -> String {
+fn render_register_html(csrf_token: &str, next: &str, error_msg: Option<&str>) -> String {
     let esc_csrf = html_escape(csrf_token);
+    let esc_next = html_escape(next);
     let err_html = error_msg
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
         .unwrap_or_default();
+    let mut login_url = Url::parse("https://local.invalid/account/login").expect("valid base");
+    if next != "/account" {
+        login_url.query_pairs_mut().append_pair("next", next);
+    }
+    let esc_login_href = html_escape(&format!(
+        "/account/login{}",
+        login_url
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default()
+    ));
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -651,25 +834,42 @@ fn render_register_html(csrf_token: &str, error_msg: Option<&str>) -> String {
 {err_html}
 <form method="post" action="/beta/register">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <input type="hidden" name="next" value="{esc_next}">
   <label>Invite Code<input type="text" name="invite_code" required></label>
   <label>Email<input type="email" name="email" required></label>
   <label>Password (min 10 chars)<input type="password" name="password" minlength="10" required></label>
   <button type="submit" class="btn-full">Create Beta Account</button>
 </form>
-<p style="margin-top:14px;margin-bottom:0"><a href="/account/login">Already have an account? Sign in</a></p>
+<p style="margin-top:14px;margin-bottom:0"><a href="{esc_login_href}">Already have an account? Sign in</a></p>
 </div></div></body></html>"#
     )
 }
 
-fn render_login_html(csrf_token: &str, error_msg: Option<&str>, beta_enabled: bool) -> String {
+fn render_login_html(
+    csrf_token: &str,
+    next: &str,
+    error_msg: Option<&str>,
+    beta_enabled: bool,
+) -> String {
     let esc_csrf = html_escape(csrf_token);
+    let esc_next = html_escape(next);
     let err_html = error_msg
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
         .unwrap_or_default();
     let signup_link = if beta_enabled {
-        r#"<p style="margin-top:14px;margin-bottom:0"><a href="/beta/register">Have an invite code? Register here</a></p>"#
+        let mut reg_url = Url::parse("https://local.invalid/beta/register").expect("valid base");
+        if next != "/account" {
+            reg_url.query_pairs_mut().append_pair("next", next);
+        }
+        let esc_reg_href = html_escape(&format!(
+            "/beta/register{}",
+            reg_url.query().map(|q| format!("?{q}")).unwrap_or_default()
+        ));
+        format!(
+            r#"<p style="margin-top:14px;margin-bottom:0"><a href="{esc_reg_href}">Have an invite code? Register here</a></p>"#
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         r#"<!DOCTYPE html>
@@ -684,12 +884,74 @@ fn render_login_html(csrf_token: &str, error_msg: Option<&str>, beta_enabled: bo
 {err_html}
 <form method="post" action="/account/login">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <input type="hidden" name="next" value="{esc_next}">
   <label>Email<input type="email" name="email" required></label>
   <label>Password<input type="password" name="password" required></label>
   <button type="submit" class="btn-full">Sign In</button>
 </form>
 {signup_link}
 </div></div></body></html>"#
+    )
+}
+
+fn render_pair_confirm_html(
+    device_id: &str,
+    device_name: &str,
+    callback: &str,
+    pair_state: &str,
+    csrf_token: &str,
+) -> String {
+    let esc_id = html_escape(device_id);
+    let esc_name = html_escape(device_name);
+    let esc_cb = html_escape(callback);
+    let esc_state = html_escape(pair_state);
+    let esc_csrf = html_escape(csrf_token);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair Desktop Device</title>
+<style>{PORTAL_CSS}</style>
+</head>
+<body><div class="auth-wrap">
+<div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
+<div class="card">
+<h2>Connect Desktop Client</h2>
+<p>Approve pairing for device <strong>{esc_name}</strong> (<code>{esc_id}</code>) to send a fresh device token directly to your local Meldkin app.</p>
+<form method="post" action="/account/pair">
+  <input type="hidden" name="csrf_token" value="{esc_csrf}">
+  <input type="hidden" name="device_id" value="{esc_id}">
+  <input type="hidden" name="device_name" value="{esc_name}">
+  <input type="hidden" name="callback" value="{esc_cb}">
+  <input type="hidden" name="state" value="{esc_state}">
+  <button type="submit" class="btn-full">Approve &amp; Connect</button>
+</form>
+</div></div></body></html>"#
+    )
+}
+
+fn render_pair_postback_html(callback: &str, pair_state: &str, raw_token: &str) -> String {
+    let esc_cb = html_escape(callback);
+    let esc_state = html_escape(pair_state);
+    let esc_tok = html_escape(raw_token);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Completing Pairing</title>
+<style>{PORTAL_CSS}</style>
+</head>
+<body><div class="auth-wrap">
+<div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
+<div class="card notice">
+<h2>Device Approved</h2>
+<p>Returning the token to your local Meldkin Desktop client...</p>
+<form id="pair-form" method="post" action="{esc_cb}">
+  <input type="hidden" name="state" value="{esc_state}">
+  <input type="hidden" name="device_token" value="{esc_tok}">
+  <button type="submit" class="btn-full">Complete Connection</button>
+</form>
+</div></div>
+<script>document.getElementById("pair-form").submit();</script>
+</body></html>"#
     )
 }
 
@@ -1119,5 +1381,161 @@ mod tests {
         }
         // 21st request from the same IP with a fresh email must still be blocked.
         assert!(check_auth_rate_limits(&limiter, &headers, "fresh@ex.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_pair_flow_and_callback_validation_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&dir.path().join("pair.db")).expect("open db");
+        store
+            .create_user("pair@meldkin.dev", "very-strong-password")
+            .expect("create user");
+
+        let cfg = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1".to_owned(),
+            jwt_secret: generate_hex_token(32),
+            db_path: dir.path().join("pair.db"),
+            allowed_redirect_hosts: std::collections::HashSet::from(["claude.ai".to_owned()]),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let hub = RoutingHub::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let router = crate::build_router(cfg, store.clone(), hub);
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let base_url = format!("http://{addr}");
+
+        // Reject non-loopback callback.
+        let bad_cb = client
+            .get(format!("{base_url}/account/pair"))
+            .query(&[
+                ("device_id", "pair-dev-1"),
+                ("device_name", "Workstation"),
+                ("callback", "https://evil.example/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+            ])
+            .send()
+            .await
+            .expect("bad cb");
+        assert_eq!(bad_cb.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Unauthenticated GET /account/pair redirects to /account/login?next=...
+        let unauth_pair = client
+            .get(format!("{base_url}/account/pair"))
+            .query(&[
+                ("device_id", "pair-dev-1"),
+                ("device_name", "Workstation"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+            ])
+            .send()
+            .await
+            .expect("unauth pair");
+        assert_eq!(unauth_pair.status(), reqwest::StatusCode::FOUND);
+        let login_loc = unauth_pair
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(login_loc.starts_with("/account/login?next="));
+
+        // Login preserves `next` redirect back to /account/pair.
+        let login_page = client
+            .get(format!("{base_url}{login_loc}"))
+            .send()
+            .await
+            .expect("login page");
+        let login_csrf_cookie = extract_cookie_pair(login_page.headers(), CSRF_COOKIE_NAME);
+        let login_html = login_page.text().await.expect("login html");
+        let login_csrf = extract_hidden_csrf(&login_html);
+        let next_marker = "name=\"next\" value=\"";
+        let n_start = login_html.find(next_marker).expect("next input") + next_marker.len();
+        let n_end = n_start + login_html[n_start..].find('"').expect("next end");
+        let next_val = login_html[n_start..n_end].replace("&amp;", "&");
+
+        let login_post = client
+            .post(format!("{base_url}/account/login"))
+            .header("cookie", &login_csrf_cookie)
+            .form(&[
+                ("email", "pair@meldkin.dev"),
+                ("password", "very-strong-password"),
+                ("csrf_token", login_csrf.as_str()),
+                ("next", next_val.as_str()),
+            ])
+            .send()
+            .await
+            .expect("login post");
+        assert_eq!(login_post.status(), reqwest::StatusCode::FOUND);
+        let sess_cookie = extract_cookie_pair(login_post.headers(), SESSION_COOKIE_NAME);
+        let pair_loc = login_post
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(pair_loc.starts_with("/account/pair?"));
+
+        // Confirm page renders and POST /account/pair returns auto-submitting form with device_token.
+        let pair_page = client
+            .get(format!("{base_url}{pair_loc}"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .expect("pair page");
+        assert_eq!(pair_page.status(), reqwest::StatusCode::OK);
+        let pair_csrf_cookie = extract_cookie_pair(pair_page.headers(), CSRF_COOKIE_NAME);
+        let pair_csrf = extract_hidden_csrf(&pair_page.text().await.expect("pair html"));
+
+        let post_pair = client
+            .post(format!("{base_url}/account/pair"))
+            .header("cookie", format!("{sess_cookie}; {pair_csrf_cookie}"))
+            .form(&[
+                ("device_id", "pair-dev-1"),
+                ("device_name", "Workstation"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+                ("csrf_token", pair_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("post pair");
+        assert_eq!(post_pair.status(), reqwest::StatusCode::OK);
+        let post_html = post_pair.text().await.expect("post pair html");
+        assert!(post_html.contains("http://127.0.0.1:18099/pair/callback"));
+        assert!(post_html.contains("name=\"device_token\""));
+
+        // Re-pairing the same device_id rotates token cleanly without error.
+        let post_pair2 = client
+            .post(format!("{base_url}/account/pair"))
+            .header("cookie", format!("{sess_cookie}; {pair_csrf_cookie}"))
+            .form(&[
+                ("device_id", "pair-dev-1"),
+                ("device_name", "Workstation-Renamed"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+                ("csrf_token", pair_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("post pair 2");
+        assert_eq!(post_pair2.status(), reqwest::StatusCode::OK);
     }
 }
