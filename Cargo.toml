@@ -4,6 +4,7 @@ members = [
     "crates/meldkin-protocol",
     "crates/meldkin-relay",
     "crates/meldkin-desktop",
+    "crates/meldkin-tauri",
 ]
 
 [workspace.package]

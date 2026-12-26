@@ -44,6 +44,7 @@ def export_public_client(out_dir: Path, run_tests: bool = True) -> None:
 
     copy_tree(REPO_ROOT / "crates" / "meldkin-protocol", out_dir / "crates" / "meldkin-protocol")
     copy_tree(REPO_ROOT / "crates" / "meldkin-desktop", out_dir / "crates" / "meldkin-desktop")
+    copy_tree(REPO_ROOT / "crates" / "meldkin-tauri", out_dir / "crates" / "meldkin-tauri")
     copy_tree(REPO_ROOT / "skills-catalog", out_dir / "skills-catalog")
 
     docs_dst = out_dir / "docs"
