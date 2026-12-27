@@ -134,7 +134,7 @@
     if (nextConfigRev !== null) lastConfigRevision = nextConfigRev;
 
     if (rootsChanged) {
-      Promise.all([loadRoots(), syncProjectMemoryRoots()]).catch(() => {});
+      Promise.all([loadRoots(), syncProjectMemoryRoots(true)]).catch(() => {});
     }
     if (configChanged) {
       loadConfig(false).catch(() => {});
@@ -632,6 +632,16 @@
 
   let currentProjectMemoryMarkdown = '';
   let pmRequestSeq = 0;
+  let pmDirty = false;
+  const PM_FIELD_IDS = ['pm-current-work', 'pm-next-step', 'pm-decisions', 'pm-verification'];
+  PM_FIELD_IDS.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('input', () => {
+        pmDirty = true;
+      });
+    }
+  });
 
   function renderProjectMemoryView(view) {
     const gitBadge = document.getElementById('pm-git-badge');
@@ -664,6 +674,7 @@
     document.getElementById('pm-next-step').value = rec.next_step || '';
     document.getElementById('pm-decisions').value = rec.decisions_constraints || '';
     document.getElementById('pm-verification').value = rec.verification || '';
+    pmDirty = false;
 
     if (view.stale) {
       staleBanner.textContent = `Warning: Workspace Git state changed since this memory was saved (${view.stale_reason || 'branch or commit differs'}). Review and save again to update.`;
@@ -718,11 +729,12 @@
     renderProjectMemoryView(view);
   }
 
-  async function syncProjectMemoryRoots() {
+  async function syncProjectMemoryRoots(preserveOnRefresh = false) {
     const data = await api('/api/roots');
     const roots = data.roots || [];
     const select = document.getElementById('pm-root-select');
     const prev = select.value;
+    const kept = Boolean(prev && roots.some((r) => r.id === prev));
     select.replaceChildren();
     if (roots.length === 0) {
       const opt = document.createElement('option');
@@ -736,12 +748,23 @@
         opt.textContent = `${r.id} (${r.path})`;
         select.appendChild(opt);
       });
-      select.value = roots.some((r) => r.id === prev) ? prev : roots[0].id;
+      select.value = kept ? prev : roots[0].id;
+    }
+
+    if (preserveOnRefresh && kept) {
+      return;
+    }
+    if (!kept && pmDirty) {
+      const saveBtn = document.getElementById('pm-save-btn');
+      if (saveBtn) saveBtn.disabled = roots.length === 0;
+      showToast('Selected root was removed — unsaved Project Memory draft kept in editor', true);
+      return;
     }
     await loadProjectMemoryForSelectedRoot();
   }
 
   document.getElementById('pm-root-select').addEventListener('change', () => {
+    pmDirty = false;
     loadProjectMemoryForSelectedRoot().catch((err) => showToast(err.message, true));
   });
 
