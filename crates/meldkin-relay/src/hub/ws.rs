@@ -43,11 +43,24 @@ pub async fn ws_client_handler(
         return (StatusCode::UNAUTHORIZED, "invalid device credentials").into_response();
     };
 
-    let Ok((conn_id, conn, out_rx)) = state.hub.try_register_connection(
+    let user_id_for_cap = device.user_id.clone();
+    let store_for_cap = &state.store;
+    let default_max_devices = state.config.max_active_devices_per_user;
+
+    let Ok((conn_id, conn, out_rx)) = state.hub.try_register_connection_with_cap(
         device.user_id.clone(),
         device.id.clone(),
         device.name,
-        state.config.max_active_devices_per_user,
+        || {
+            if store_for_cap
+                .is_user_unlimited(&user_id_for_cap)
+                .unwrap_or(false)
+            {
+                0
+            } else {
+                default_max_devices
+            }
+        },
     ) else {
         return (
             StatusCode::CONFLICT,

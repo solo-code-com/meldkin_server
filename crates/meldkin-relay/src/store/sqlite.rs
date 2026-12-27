@@ -9,6 +9,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::Argon2;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -120,7 +121,9 @@ pub struct DailyUsageRow {
 
 #[derive(Debug, Clone)]
 pub struct UserUsageRow {
+    pub user_id: String,
     pub email: String,
+    pub plan: String,
     pub device_count: i64,
     pub online_devices: i64,
     pub ok_count_7d: i64,
@@ -161,6 +164,17 @@ pub enum FeedbackSubmitOutcome {
     Created(String),
     QuotaExceeded,
     Duplicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairConfirmOutcome {
+    Confirmed,
+    AlreadyConfirmed,
+    NotFound,
+    InvalidCredential,
+    Expired,
+    Revoked,
+    Conflict,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +226,7 @@ impl SqliteStore {
                 id TEXT PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
+                plan TEXT NOT NULL DEFAULT 'free',
                 created_at INTEGER NOT NULL
             );
 
@@ -292,8 +307,39 @@ impl SqliteStore {
             CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback_items(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback_items(user_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_feedback_ip_created ON feedback_items(ip_hash, created_at);
+
+            CREATE TABLE IF NOT EXISTS pending_device_pairings (
+                pair_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                device_name TEXT NOT NULL,
+                new_token_hash TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                confirmed_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_pairings_device ON pending_device_pairings(device_id, user_id);
             "#,
         )?;
+
+        // Safe additive migration for existing databases created before `users.plan`.
+        let mut has_plan_col = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols.flatten() {
+                if col == "plan" {
+                    has_plan_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_plan_col {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -403,6 +449,11 @@ impl SqliteStore {
                 "UPDATE oauth_refresh_tokens SET revoked_at = ?1
                  WHERE device_id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
                 params![now, device_id, user_id],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_device_pairings
+                 WHERE device_id = ?1 AND user_id = ?2 AND confirmed_at IS NULL",
+                params![device_id, user_id],
             )?;
         }
         tx.commit()?;
@@ -537,6 +588,166 @@ impl SqliteStore {
             user_id: user_id.to_owned(),
             name: name.to_owned(),
         })
+    }
+
+    /// Starts a two-phase device pairing without modifying `devices` yet so any existing token stays valid.
+    pub fn begin_device_pairing(
+        &self,
+        device_id: &str,
+        user_id: &str,
+        name: &str,
+        raw_new_token: &str,
+        ttl_secs: i64,
+    ) -> Result<String, StoreError> {
+        let new_token_hash = sha256_hex(raw_new_token);
+        let now = now_unix_secs();
+        let expires_at = now + ttl_secs;
+        let pair_id = Uuid::new_v4().to_string();
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT user_id, revoked_at FROM devices WHERE id = ?1",
+                params![device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((owner, revoked_at)) = existing {
+            if owner != user_id {
+                return Err(StoreError::InvalidCredential);
+            }
+            if revoked_at.is_some() {
+                return Err(StoreError::NotFound("device is revoked".to_owned()));
+            }
+        }
+
+        // Remove stale unconfirmed pairings for this device so only the latest attempt is pending.
+        tx.execute(
+            "DELETE FROM pending_device_pairings
+             WHERE device_id = ?1 AND user_id = ?2 AND confirmed_at IS NULL",
+            params![device_id, user_id],
+        )?;
+
+        tx.execute(
+            "INSERT INTO pending_device_pairings
+             (pair_id, device_id, user_id, device_name, new_token_hash, expires_at, confirmed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            params![pair_id, device_id, user_id, name, new_token_hash, expires_at, now],
+        )?;
+        tx.commit()?;
+        Ok(pair_id)
+    }
+
+    /// Confirms a pending pairing once Desktop has persisted `raw_new_token`, rotating `devices.token_hash` atomically.
+    /// Idempotent when retried with the exact same `(pair_id, device_id, raw_new_token)` after confirmation.
+    pub fn confirm_device_pairing(
+        &self,
+        pair_id: &str,
+        device_id: &str,
+        raw_new_token: &str,
+    ) -> Result<PairConfirmOutcome, StoreError> {
+        let presented_hash = sha256_hex(raw_new_token);
+        let now = now_unix_secs();
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, String, String, String, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT device_id, user_id, device_name, new_token_hash, expires_at, confirmed_at
+                 FROM pending_device_pairings WHERE pair_id = ?1",
+                params![pair_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((row_device_id, user_id, device_name, expected_hash, expires_at, confirmed_at)) =
+            row
+        else {
+            return Ok(PairConfirmOutcome::NotFound);
+        };
+
+        if row_device_id != device_id
+            || !bool::from(presented_hash.as_bytes().ct_eq(expected_hash.as_bytes()))
+        {
+            return Ok(PairConfirmOutcome::InvalidCredential);
+        }
+
+        if confirmed_at.is_some() {
+            let current: Option<(String, String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT user_id, token_hash, revoked_at FROM devices WHERE id = ?1",
+                    params![device_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            return match current {
+                None => Ok(PairConfirmOutcome::NotFound),
+                Some((owner, _, _)) if owner != user_id => Ok(PairConfirmOutcome::Conflict),
+                Some((_, _, Some(_))) => Ok(PairConfirmOutcome::Revoked),
+                Some((_, cur_hash, None))
+                    if bool::from(cur_hash.as_bytes().ct_eq(expected_hash.as_bytes())) =>
+                {
+                    Ok(PairConfirmOutcome::AlreadyConfirmed)
+                }
+                Some(_) => Ok(PairConfirmOutcome::Conflict),
+            };
+        }
+
+        if now > expires_at {
+            return Ok(PairConfirmOutcome::Expired);
+        }
+
+        let existing: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT user_id, revoked_at FROM devices WHERE id = ?1",
+                params![device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        match existing {
+            Some((owner, _)) if owner != user_id => return Ok(PairConfirmOutcome::Conflict),
+            Some((_, Some(_))) => return Ok(PairConfirmOutcome::Revoked),
+            Some(_) => {
+                let updated = tx.execute(
+                    "UPDATE devices SET name = ?1, token_hash = ?2
+                     WHERE id = ?3 AND user_id = ?4 AND revoked_at IS NULL",
+                    params![device_name, expected_hash, device_id, user_id],
+                )?;
+                if updated != 1 {
+                    return Ok(PairConfirmOutcome::Revoked);
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO devices (id, user_id, name, token_hash, revoked_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                    params![device_id, user_id, device_name, expected_hash, now],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE pending_device_pairings SET confirmed_at = ?1
+             WHERE pair_id = ?2 AND confirmed_at IS NULL",
+            params![now, pair_id],
+        )?;
+        tx.commit()?;
+        Ok(PairConfirmOutcome::Confirmed)
     }
 
     /// Registers a device for `user_id`, storing only the SHA-256 hash of `raw_device_token`.
@@ -841,7 +1052,7 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut user_stmt = conn.prepare(
-            "SELECT u.id, u.email,
+            "SELECT u.id, u.email, u.plan,
                     (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL),
                     COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.ok_count ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.offline_count ELSE 0 END), 0),
@@ -849,7 +1060,7 @@ impl SqliteStore {
                     COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.error_count ELSE 0 END), 0)
              FROM users u
              LEFT JOIN mcp_usage_daily m ON m.user_id = u.id
-             GROUP BY u.id, u.email
+             GROUP BY u.id, u.email, u.plan
              ORDER BY (COALESCE(SUM(CASE WHEN m.day_utc >= ?1 THEN m.ok_count + m.offline_count + m.rate_limited_count + m.error_count ELSE 0 END), 0)) DESC,
                       u.created_at DESC
              LIMIT 50",
@@ -859,13 +1070,15 @@ impl SqliteStore {
                 let uid: String = r.get(0)?;
                 let online_devices = online_by_user.get(uid.as_str()).copied().unwrap_or(0);
                 Ok(UserUsageRow {
+                    user_id: uid,
                     email: r.get(1)?,
-                    device_count: r.get(2)?,
+                    plan: r.get(2)?,
+                    device_count: r.get(3)?,
                     online_devices,
-                    ok_count_7d: r.get(3)?,
-                    offline_count_7d: r.get(4)?,
-                    rate_limited_count_7d: r.get(5)?,
-                    error_count_7d: r.get(6)?,
+                    ok_count_7d: r.get(4)?,
+                    offline_count_7d: r.get(5)?,
+                    rate_limited_count_7d: r.get(6)?,
+                    error_count_7d: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -930,13 +1143,21 @@ impl SqliteStore {
         let tx = conn.transaction()?;
 
         if let Some(uid) = input.user_id.as_deref() {
-            let count_24h: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM feedback_items WHERE user_id = ?1 AND created_at >= ?2",
-                params![uid, cutoff_24h],
-                |r| r.get(0),
-            )?;
-            if count_24h >= 5 {
-                return Ok(FeedbackSubmitOutcome::QuotaExceeded);
+            let plan: Option<String> = tx
+                .query_row("SELECT plan FROM users WHERE id = ?1", params![uid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let unlimited = plan.as_deref() == Some("unlimited");
+            if !unlimited {
+                let count_24h: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM feedback_items WHERE user_id = ?1 AND created_at >= ?2",
+                    params![uid, cutoff_24h],
+                    |r| r.get(0),
+                )?;
+                if count_24h >= 5 {
+                    return Ok(FeedbackSubmitOutcome::QuotaExceeded);
+                }
             }
             let dup: Option<String> = tx
                 .query_row(
@@ -994,6 +1215,32 @@ impl SqliteStore {
         )?;
         tx.commit()?;
         Ok(FeedbackSubmitOutcome::Created(id))
+    }
+
+    /// Returns `true` when `user_id` has `plan = 'unlimited'`.
+    pub fn is_user_unlimited(&self, user_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let plan: Option<String> = conn
+            .query_row(
+                "SELECT plan FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(plan.as_deref() == Some("unlimited"))
+    }
+
+    /// Updates a user's plan (`free` or `unlimited`).
+    pub fn set_user_plan(&self, user_id: &str, plan: &str) -> Result<bool, StoreError> {
+        if plan != "free" && plan != "unlimited" {
+            return Err(StoreError::InvalidCredential);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE users SET plan = ?1 WHERE id = ?2",
+            params![plan, user_id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Updates the status of a feedback item (`new`, `reviewed`, `resolved`).
@@ -1402,9 +1649,19 @@ mod tests {
             FeedbackSubmitOutcome::QuotaExceeded
         );
 
+        // Upgrading user to `unlimited` bypasses the 24h feedback quota.
+        assert!(store.set_user_plan(&user.id, "unlimited").expect("upgrade"));
+        assert!(store.is_user_unlimited(&user.id).expect("is unlimited"));
+        assert!(matches!(
+            store
+                .submit_feedback_atomic(&make_input(6, "hash-6"))
+                .expect("unlimited submit"),
+            FeedbackSubmitOutcome::Created(_)
+        ));
+
         let stats = store.load_admin_stats(&[]).expect("stats");
-        assert_eq!(stats.new_feedback_count, 5);
-        assert_eq!(stats.feedback_items.len(), 5);
+        assert_eq!(stats.new_feedback_count, 6);
+        assert_eq!(stats.feedback_items.len(), 6);
         assert_eq!(
             stats.feedback_items[0].user_email.as_deref(),
             Some("fb@meldkin.dev")
@@ -1412,10 +1669,43 @@ mod tests {
 
         assert!(store.update_feedback_status(&id1, "resolved").expect("upd"));
         let stats2 = store.load_admin_stats(&[]).expect("stats2");
-        assert_eq!(stats2.new_feedback_count, 4);
+        assert_eq!(stats2.new_feedback_count, 5);
 
         assert!(store.delete_feedback(&id1).expect("del"));
         let stats3 = store.load_admin_stats(&[]).expect("stats3");
-        assert_eq!(stats3.feedback_items.len(), 4);
+        assert_eq!(stats3.feedback_items.len(), 5);
+    }
+
+    #[test]
+    fn migrates_legacy_users_table_without_plan_column() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy.db");
+        {
+            let raw_conn = Connection::open(&db_path).expect("raw open");
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE users (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );
+                    INSERT INTO users (id, email, password_hash, created_at)
+                    VALUES ('u-legacy', 'legacy@meldkin.dev', 'hash', 1000);",
+                )
+                .expect("seed legacy table");
+        }
+
+        let store = SqliteStore::open(&db_path).expect("migrate open");
+        assert!(!store
+            .is_user_unlimited("u-legacy")
+            .expect("default free after migration"));
+        assert!(store
+            .set_user_plan("u-legacy", "unlimited")
+            .expect("upgrade migrated user"));
+        assert!(store.is_user_unlimited("u-legacy").expect("now unlimited"));
+        assert!(!store
+            .set_user_plan("missing-user", "unlimited")
+            .expect("missing user returns false"));
     }
 }

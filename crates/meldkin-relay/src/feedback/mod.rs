@@ -20,6 +20,7 @@ const MAX_MESSAGE_CHARS: usize = 2000;
 const MIN_MESSAGE_CHARS: usize = 15;
 const MAX_META_CHARS: usize = 40;
 const AUTH_LIMIT_PER_MIN: u32 = 3;
+const UNLIMITED_SERVICE_LIMIT_PER_MIN: u32 = 30;
 const ANON_LIMIT_PER_MIN: u32 = 2;
 
 /// Shared state for `/api/feedback`.
@@ -116,9 +117,17 @@ pub async fn post_feedback(
     let ip_hash = sha256_hex(&format!("{}|{client_ip}", state.config.jwt_secret));
 
     if let Some(uid) = user_id.as_deref() {
+        let is_unlimited = state.store.is_user_unlimited(uid).unwrap_or(false);
+        // Free-tier enforces 3 req/min; Unlimited bypasses Free-tier quota but keeps a
+        // service-level anti-flood cap (30 req/min) to protect SQLite from runaway loops.
+        let per_min_limit = if is_unlimited {
+            UNLIMITED_SERVICE_LIMIT_PER_MIN
+        } else {
+            AUTH_LIMIT_PER_MIN
+        };
         if let Err(retry_after) = state
             .limiter
-            .check_and_record(&format!("fb:user:{uid}"), AUTH_LIMIT_PER_MIN)
+            .check_and_record(&format!("fb:user:{uid}"), per_min_limit)
         {
             return error_json(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -128,7 +137,7 @@ pub async fn post_feedback(
         }
         if let Err(retry_after) = state
             .limiter
-            .check_and_record(&format!("fb:ip:{ip_hash}"), AUTH_LIMIT_PER_MIN * 2)
+            .check_and_record(&format!("fb:ip:{ip_hash}"), per_min_limit * 2)
         {
             return error_json(
                 StatusCode::TOO_MANY_REQUESTS,

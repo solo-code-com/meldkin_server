@@ -605,3 +605,166 @@ async fn anti_abuse_rate_limit_device_cap_and_idle_timeout() {
     // 3. Idle timeout closes connection when ws_idle_timeout_secs = 1 (checked on heartbeat or state).
     drop(conn1_reconnected);
 }
+
+#[tokio::test]
+async fn unlimited_plan_bypasses_free_tier_limits_across_mcp_ws_and_feedback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let db_path = tmp.path().join("plan-e2e.db");
+    let store = SqliteStore::open(&db_path).expect("open");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+        rate_limit_per_min: 1,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 0,
+        beta_signup_enabled: true,
+        admin_token: None,
+    });
+    let hub = RoutingHub::new();
+    let app = build_router(Arc::clone(&config), store.clone(), hub);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let user = store
+        .create_user("plan-e2e@meldkin.dev", "pw-plan")
+        .expect("user");
+    store
+        .register_device("dev-u1", &user.id, "PC-1", "tok-u1")
+        .expect("d1");
+    store
+        .register_device("dev-u2", &user.id, "PC-2", "tok-u2")
+        .expect("d2");
+
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+    let jwt = sign_access_token(
+        &config.jwt_secret,
+        &config.public_base_url,
+        &user.id,
+        "dev-u1",
+        "mcp:read",
+        vec![],
+    )
+    .expect("jwt");
+    let client = reqwest::Client::new();
+
+    // --- Free plan: 2nd WS device gets 409, 2nd MCP request gets 429, 4th feedback gets 429 ---
+    let mut conn1 = connect_raw_ws(&ws_url, "dev-u1", "tok-u1").await;
+    let responder_handle = tokio::spawn(async move {
+        while let Some(Ok(frame)) = conn1.next().await {
+            if let Ok(text) = frame.to_text() {
+                if let Ok(WsMessage::McpRequest { relay_req_id, .. }) = serde_json::from_str(text) {
+                    let resp = WsMessage::McpResponse {
+                        relay_req_id,
+                        payload: Value::Null,
+                    };
+                    if conn1
+                        .send(Message::Text(
+                            serde_json::to_string(&resp).expect("ser").into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut req2 = ws_url.clone().into_client_request().expect("req2");
+    req2.headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok-u2"));
+    req2.headers_mut().insert(
+        HeaderName::from_static("x-device-id"),
+        HeaderValue::from_static("dev-u2"),
+    );
+    let err_409 = connect_async(req2).await.expect_err("free cap 409");
+    assert!(err_409.to_string().contains("409"));
+
+    let mcp1 = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .expect("mcp1");
+    assert!(mcp1.status().is_success());
+    let mcp2 = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("mcp2");
+    assert_eq!(mcp2.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    for i in 1..=3 {
+        let fb = client
+            .post(format!("{base_url}/api/feedback"))
+            .bearer_auth("tok-u1")
+            .header("x-device-id", "dev-u1")
+            .json(&json!({
+                "category": "feature",
+                "title": format!("Free item {i}"),
+                "message": format!("Detailed feedback body for free item {i}."),
+            }))
+            .send()
+            .await
+            .expect("fb");
+        assert_eq!(fb.status(), reqwest::StatusCode::CREATED);
+    }
+    let fb_429 = client
+        .post(format!("{base_url}/api/feedback"))
+        .bearer_auth("tok-u1")
+        .header("x-device-id", "dev-u1")
+        .json(&json!({
+            "category": "feature",
+            "title": "Free item 4",
+            "message": "Detailed feedback body for free item 4.",
+        }))
+        .send()
+        .await
+        .expect("fb 429");
+    assert_eq!(fb_429.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // --- Upgrade to Unlimited: 2nd WS connects, multiple MCP calls succeed, >5 feedbacks succeed ---
+    assert!(store.set_user_plan(&user.id, "unlimited").expect("upgrade"));
+    let conn2 = connect_raw_ws(&ws_url, "dev-u2", "tok-u2").await;
+
+    for _ in 0..3 {
+        let r = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&jwt)
+            .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .send()
+            .await
+            .expect("unlimited mcp");
+        assert!(r.status().is_success());
+    }
+
+    for i in 4..=7 {
+        let fb = client
+            .post(format!("{base_url}/api/feedback"))
+            .bearer_auth("tok-u1")
+            .header("x-device-id", "dev-u1")
+            .json(&json!({
+                "category": "bug",
+                "title": format!("Unlimited item {i}"),
+                "message": format!("Detailed feedback body for unlimited item {i}."),
+            }))
+            .send()
+            .await
+            .expect("unlimited fb");
+        assert_eq!(fb.status(), reqwest::StatusCode::CREATED);
+    }
+
+    responder_handle.abort();
+    drop(conn2);
+}

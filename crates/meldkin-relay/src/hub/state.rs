@@ -49,7 +49,7 @@ impl ClientConn {
     }
 
     pub fn trigger_disconnect(&self) {
-        let _ = self.disconnect_tx.send(true);
+        self.disconnect_tx.send_replace(true);
     }
 
     pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
@@ -86,6 +86,20 @@ impl RoutingHub {
         device_name: String,
         max_active_devices_per_user: usize,
     ) -> Result<(Uuid, Arc<ClientConn>, mpsc::Receiver<WsMessage>), &'static str> {
+        self.try_register_connection_with_cap(user_id, device_id, device_name, || {
+            max_active_devices_per_user
+        })
+    }
+
+    /// Atomically resolves the active device cap (e.g. from SQLite) and registers the connection
+    /// under the same `connections` write lock so a concurrent plan downgrade cannot race.
+    pub fn try_register_connection_with_cap(
+        &self,
+        user_id: String,
+        device_id: String,
+        device_name: String,
+        resolve_cap: impl FnOnce() -> usize,
+    ) -> Result<(Uuid, Arc<ClientConn>, mpsc::Receiver<WsMessage>), &'static str> {
         let conn_id = Uuid::new_v4();
         let (ws_tx, ws_rx) = mpsc::channel(128);
         let (disconnect_tx, _) = watch::channel(false);
@@ -101,6 +115,7 @@ impl RoutingHub {
 
         let old_conn = {
             let mut guard = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            let max_active_devices_per_user = resolve_cap();
             let key = (user_id.clone(), device_id);
             if !guard.contains_key(&key) && max_active_devices_per_user > 0 {
                 let active_count = guard.keys().filter(|(u, _)| u == &user_id).count();
@@ -153,6 +168,80 @@ impl RoutingHub {
         } else {
             false
         }
+    }
+
+    /// Enforces `max_active_devices` for `user_id` immediately (e.g. on downgrade from unlimited to free),
+    /// keeping the most recently active connections and disconnecting the excess ones.
+    pub fn enforce_user_device_cap(&self, user_id: &str, max_active_devices: usize) -> usize {
+        let mut guard = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let evicted = Self::evict_excess_locked(&mut guard, user_id, max_active_devices);
+        drop(guard);
+
+        let count = evicted.len();
+        for conn in evicted {
+            conn.trigger_disconnect();
+            self.fail_pending_for_conn(conn.conn_id, "plan downgraded to free tier");
+        }
+        count
+    }
+
+    /// Atomically runs `update_plan` (e.g. SQLite `set_user_plan`) and enforces `max_active_devices`
+    /// under the same `connections` write lock so concurrent WS registrations cannot see a stale plan.
+    pub fn update_user_plan_and_enforce<E>(
+        &self,
+        user_id: &str,
+        enforce_cap: Option<usize>,
+        update_plan: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let (updated, evicted) = {
+            let mut guard = self.connections.write().unwrap_or_else(|e| e.into_inner());
+            let updated = update_plan()?;
+            let evicted = match (updated, enforce_cap) {
+                (true, Some(cap)) if cap > 0 => Self::evict_excess_locked(&mut guard, user_id, cap),
+                _ => Vec::new(),
+            };
+            (updated, evicted)
+        };
+
+        for conn in evicted {
+            conn.trigger_disconnect();
+            self.fail_pending_for_conn(conn.conn_id, "plan downgraded to free tier");
+        }
+        Ok(updated)
+    }
+
+    fn evict_excess_locked(
+        guard: &mut HashMap<(String, String), Arc<ClientConn>>,
+        user_id: &str,
+        max_active_devices: usize,
+    ) -> Vec<Arc<ClientConn>> {
+        if max_active_devices == 0 {
+            return Vec::new();
+        }
+        let mut user_conns: Vec<((String, String), i64, Arc<ClientConn>)> = guard
+            .iter()
+            .filter(|((u, _), _)| u == user_id)
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    c.last_activity_ms
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    Arc::clone(c),
+                )
+            })
+            .collect();
+        if user_conns.len() <= max_active_devices {
+            return Vec::new();
+        }
+        // Keep the most recently active devices; break ties deterministically by device_id.
+        user_conns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .1.cmp(&b.0 .1)));
+        let mut removed = Vec::new();
+        for (key, _, _) in user_conns.into_iter().skip(max_active_devices) {
+            if let Some(conn) = guard.remove(&key) {
+                removed.push(conn);
+            }
+        }
+        removed
     }
 
     /// Removes the connection entry ONLY if `entry.conn_id == closing_conn_id`,
@@ -382,5 +471,103 @@ mod tests {
         .expect("disconnect watch must fire immediately");
         assert!(*rx.borrow());
         assert!(hub.get_connection("u1", "d1").is_none());
+    }
+
+    #[test]
+    fn concurrent_ws_registration_and_plan_downgrade_enforces_free_cap() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Interleaving 1: WS registration acquires lock while plan is still `unlimited`,
+        // admin downgrade waits on lock and immediately evicts the excess connection.
+        let hub = Arc::new(RoutingHub::new());
+        let is_unlimited = Arc::new(AtomicBool::new(true));
+        let (_c1, _conn1, _rx1) = hub
+            .try_register_connection("u1".to_owned(), "d1".to_owned(), "D1".to_owned(), 0)
+            .expect("d1");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+
+        let hub_ws = Arc::clone(&hub);
+        let unlim_ws = Arc::clone(&is_unlimited);
+        let ws_thread = std::thread::spawn(move || {
+            hub_ws.try_register_connection_with_cap(
+                "u1".to_owned(),
+                "d2".to_owned(),
+                "D2".to_owned(),
+                || {
+                    let _ = entered_tx.send(());
+                    let _ = proceed_rx.recv();
+                    if unlim_ws.load(Ordering::SeqCst) {
+                        0
+                    } else {
+                        1
+                    }
+                },
+            )
+        });
+
+        // Wait until WS thread is inside `connections.write()` reading the plan.
+        entered_rx.recv().expect("ws entered");
+
+        let hub_adm = Arc::clone(&hub);
+        let unlim_adm = Arc::clone(&is_unlimited);
+        let adm_thread = std::thread::spawn(move || {
+            hub_adm.update_user_plan_and_enforce("u1", Some(1), || {
+                unlim_adm.store(false, Ordering::SeqCst);
+                Ok::<bool, ()>(true)
+            })
+        });
+
+        // Give admin thread a moment to block on `connections.write()`, then let WS finish.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        proceed_tx.send(()).expect("proceed");
+
+        let ws_res = ws_thread.join().expect("ws join");
+        assert!(ws_res.is_ok());
+        assert_eq!(adm_thread.join().expect("adm join"), Ok(true));
+        assert_eq!(hub.list_online_device_ids("u1").len(), 1);
+
+        // Interleaving 2: Admin downgrade acquires lock first, WS registration waits on lock
+        // and then sees `free` (`cap = 1`), rejecting d3.
+        is_unlimited.store(true, Ordering::SeqCst);
+        let (adm_entered_tx, adm_entered_rx) = std::sync::mpsc::channel();
+        let (adm_proceed_tx, adm_proceed_rx) = std::sync::mpsc::channel();
+
+        let hub_adm2 = Arc::clone(&hub);
+        let unlim_adm2 = Arc::clone(&is_unlimited);
+        let adm_thread2 = std::thread::spawn(move || {
+            hub_adm2.update_user_plan_and_enforce("u1", Some(1), || {
+                let _ = adm_entered_tx.send(());
+                let _ = adm_proceed_rx.recv();
+                unlim_adm2.store(false, Ordering::SeqCst);
+                Ok::<bool, ()>(true)
+            })
+        });
+
+        adm_entered_rx.recv().expect("adm entered");
+        let hub_ws2 = Arc::clone(&hub);
+        let unlim_ws2 = Arc::clone(&is_unlimited);
+        let ws_thread2 = std::thread::spawn(move || {
+            hub_ws2.try_register_connection_with_cap(
+                "u1".to_owned(),
+                "d3".to_owned(),
+                "D3".to_owned(),
+                || {
+                    if unlim_ws2.load(Ordering::SeqCst) {
+                        0
+                    } else {
+                        1
+                    }
+                },
+            )
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        adm_proceed_tx.send(()).expect("adm proceed");
+
+        assert_eq!(adm_thread2.join().expect("adm2 join"), Ok(true));
+        assert!(ws_thread2.join().expect("ws2 join").is_err());
+        assert_eq!(hub.list_online_device_ids("u1").len(), 1);
     }
 }

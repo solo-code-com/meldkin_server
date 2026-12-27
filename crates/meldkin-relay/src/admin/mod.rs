@@ -69,6 +69,13 @@ pub struct FeedbackStatusForm {
     pub csrf_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UserPlanForm {
+    pub plan: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
 fn default_max_uses() -> i64 {
     5
 }
@@ -292,6 +299,59 @@ pub async fn post_admin_delete_feedback(
         .await;
     }
     redirect_no_store("/admin")
+}
+
+/// `POST /admin/users/{user_id}/plan`
+pub async fn post_admin_set_user_plan(
+    State(state): State<AdminState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<UserPlanForm>,
+) -> Response {
+    if admin_enabled(&state.config).is_none() {
+        return not_found_no_store();
+    }
+    if !verify_admin_session(&state.config, &headers) {
+        return redirect_no_store("/admin/login");
+    }
+    if !verify_csrf_cookie(&state.config, &headers, "admin", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid CSRF token");
+    }
+    let next_plan = form.plan.trim();
+    if next_plan != "free" && next_plan != "unlimited" {
+        return render_admin_page(&state, StatusCode::BAD_REQUEST, None, Some("Invalid plan."))
+            .await;
+    }
+    let enforce_cap = if next_plan == "free" {
+        Some(state.config.max_active_devices_per_user)
+    } else {
+        None
+    };
+    match state
+        .hub
+        .update_user_plan_and_enforce(&user_id, enforce_cap, || {
+            state.store.set_user_plan(&user_id, next_plan)
+        }) {
+        Ok(true) => redirect_no_store("/admin"),
+        Ok(false) => {
+            render_admin_page(
+                &state,
+                StatusCode::NOT_FOUND,
+                None,
+                Some("User account not found."),
+            )
+            .await
+        }
+        Err(err) => {
+            render_admin_page(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Some(&format!("Failed to update user plan: {err}")),
+            )
+            .await
+        }
+    }
 }
 
 async fn render_admin_page(
@@ -642,8 +702,20 @@ fn render_admin_html(
         } else {
             r#"<span class="pill">0 online</span>"#.to_owned()
         };
+        let esc_uid = html_escape(&u.user_id);
+        let is_unlim = u.plan == "unlimited";
+        let plan_pill = if is_unlim {
+            r#"<span class="pill on">unlimited</span>"#
+        } else {
+            r#"<span class="pill">free</span>"#
+        };
+        let (target_plan, btn_label, btn_cls) = if is_unlim {
+            ("free", "Set Free", "secondary")
+        } else {
+            ("unlimited", "Upgrade Unlimited", "")
+        };
         user_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            r#"<tr><td>{}</td><td>{plan_pill}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method="post" action="/admin/users/{esc_uid}/plan" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><input type="hidden" name="plan" value="{target_plan}"><button type="submit" class="{btn_cls}" style="padding:4px 8px;font-size:11px">{btn_label}</button></form></td></tr>"#,
             html_escape(&u.email),
             u.device_count,
             online_pill,
@@ -654,7 +726,7 @@ fn render_admin_html(
         ));
     }
     if user_rows.is_empty() {
-        user_rows.push_str(r#"<tr><td colspan="6">No registered users yet.</td></tr>"#);
+        user_rows.push_str(r#"<tr><td colspan="8">No registered users yet.</td></tr>"#);
     }
 
     let mut inv_rows = String::new();
@@ -785,7 +857,7 @@ fn render_admin_html(
 
 <div class="card">
   <h3>Users &amp; 7-Day Frequency</h3>
-  <table><thead><tr><th>Email</th><th>Devices</th><th>7d Calls</th><th>OK</th><th>Offline</th><th>429</th></tr></thead><tbody>{user_rows}</tbody></table>
+  <table><thead><tr><th>Email</th><th>Plan</th><th>Devices</th><th>7d Calls</th><th>OK</th><th>Offline</th><th>429</th><th>Actions</th></tr></thead><tbody>{user_rows}</tbody></table>
 </div>
 
 <div class="card">
@@ -1119,5 +1191,159 @@ mod tests {
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::SEE_OTHER);
         assert_eq!(store.load_admin_stats(&[]).unwrap().feedback_items.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn admin_toggles_user_plan_between_free_and_unlimited() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("admin_plan.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        let user = store
+            .create_user("tester@meldkin.dev", "strongpass123")
+            .expect("user");
+        assert!(!store.is_user_unlimited(&user.id).expect("check"));
+
+        let hub = RoutingHub::new();
+        let app = build_router(
+            make_config(db_path, Some("admin-tok-plan")),
+            store.clone(),
+            hub.clone(),
+        );
+
+        let login_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csrf_cookie = extract_cookie_header(&login_page);
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let csrf = extract_hidden_csrf(&login_html);
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-tok-plan&csrf_token={csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session_cookie = extract_cookie_header(&login_res);
+
+        let dash = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(COOKIE, &session_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dash_csrf_cookie = extract_cookie_header(&dash);
+        let dash_html = String::from_utf8(
+            to_bytes(dash.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dash_html.contains("tester@meldkin.dev"));
+        let dash_csrf = extract_hidden_csrf(&dash_html);
+
+        // Nonexistent user returns 404 Not Found with clear error message.
+        let missing_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/users/nonexistent-user-id/plan")
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("plan=unlimited&csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+        let missing_html = String::from_utf8(
+            to_bytes(missing_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(missing_html.contains("User account not found."));
+
+        // Upgrade user to unlimited and connect 2 devices simultaneously.
+        let upgrade_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/users/{}/plan", user.id))
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("plan=unlimited&csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgrade_res.status(), StatusCode::SEE_OTHER);
+        assert!(store.is_user_unlimited(&user.id).expect("unlimited"));
+
+        let (_c1, conn1, _rx1) = hub
+            .try_register_connection(user.id.clone(), "dev-1".to_owned(), "D1".to_owned(), 0)
+            .expect("dev 1");
+        let (_c2, conn2, _rx2) = hub
+            .try_register_connection(user.id.clone(), "dev-2".to_owned(), "D2".to_owned(), 0)
+            .expect("dev 2");
+        // Make dev-2 more recently active so dev-1 is evicted on downgrade.
+        conn1
+            .last_activity_ms
+            .store(1_000, std::sync::atomic::Ordering::Relaxed);
+        conn2
+            .last_activity_ms
+            .store(2_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(hub.list_online_device_ids(&user.id).len(), 2);
+
+        // Downgrading to free immediately enforces max_active_devices_per_user (1).
+        let downgrade_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/users/{}/plan", user.id))
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("plan=free&csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(downgrade_res.status(), StatusCode::SEE_OTHER);
+        assert!(!store.is_user_unlimited(&user.id).expect("free again"));
+        let remaining = hub.list_online_device_ids(&user.id);
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains("dev-2"));
+        assert!(*conn1.disconnect_tx.borrow());
+        assert!(!*conn2.disconnect_tx.borrow());
     }
 }

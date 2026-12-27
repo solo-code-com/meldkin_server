@@ -66,25 +66,28 @@ pub async fn mcp_http_handler(
         )
             .into_response();
     }
-    if let Err(retry_after) = state
-        .rate_limiter
-        .check_and_record(&claims.sub, state.config.rate_limit_per_min)
-    {
-        let _ = state
-            .store
-            .record_mcp_usage(&claims.sub, UsageOutcome::RateLimited);
-        let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(JsonRpcResponse::err(
-                rpc_id,
-                JsonRpcError::new(ERR_INTERNAL_ERROR, "rate limit exceeded"),
-            )),
-        )
-            .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(RETRY_AFTER, val);
+    let is_unlimited = state.store.is_user_unlimited(&claims.sub).unwrap_or(false);
+    if !is_unlimited {
+        if let Err(retry_after) = state
+            .rate_limiter
+            .check_and_record(&claims.sub, state.config.rate_limit_per_min)
+        {
+            let _ = state
+                .store
+                .record_mcp_usage(&claims.sub, UsageOutcome::RateLimited);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(JsonRpcResponse::err(
+                    rpc_id,
+                    JsonRpcError::new(ERR_INTERNAL_ERROR, "rate limit exceeded"),
+                )),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            return resp;
         }
-        return resp;
     }
 
     let is_notification = payload.get("id").is_none();

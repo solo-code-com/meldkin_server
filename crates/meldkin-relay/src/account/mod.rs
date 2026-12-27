@@ -9,7 +9,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Form;
+use axum::{Form, Json};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::config::RelayConfig;
 use crate::hub::rate_limit::RateLimiter;
 use crate::hub::state::RoutingHub;
-use crate::store::sqlite::{now_unix_secs, DeviceStatusRecord, SqliteStore};
+use crate::store::sqlite::{now_unix_secs, DeviceStatusRecord, PairConfirmOutcome, SqliteStore};
 
 const SESSION_COOKIE_NAME: &str = "meldkin_acct_session";
 const CSRF_COOKIE_NAME: &str = "meldkin_acct_csrf";
@@ -74,6 +74,8 @@ pub struct PairQuery {
     pub device_name: String,
     pub callback: String,
     pub state: String,
+    #[serde(default)]
+    pub pair_v: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +84,8 @@ pub struct PairForm {
     pub device_name: String,
     pub callback: String,
     pub state: String,
+    #[serde(default)]
+    pub pair_v: Option<u8>,
     #[serde(default)]
     pub csrf_token: String,
 }
@@ -397,6 +401,13 @@ pub async fn get_pair(
     headers: HeaderMap,
     Query(q): Query<PairQuery>,
 ) -> Response {
+    if q.pair_v != Some(2) {
+        return html_response(
+            StatusCode::UPGRADE_REQUIRED,
+            render_pair_upgrade_required_html(),
+            &[],
+        );
+    }
     if let Err(msg) = validate_pair_params(&q.device_id, &q.device_name, &q.callback, &q.state) {
         return plain_no_store(StatusCode::BAD_REQUEST, msg);
     }
@@ -408,6 +419,7 @@ pub async fn get_pair(
             .append_pair("device_id", q.device_id.trim())
             .append_pair("device_name", q.device_name.trim())
             .append_pair("callback", q.callback.trim())
+            .append_pair("pair_v", "2")
             .append_pair("state", q.state.trim());
         let next_path = format!("/account/pair?{}", pair_url.query().unwrap_or_default());
         let mut login_url = Url::parse("https://local.invalid/account/login").expect("valid base");
@@ -434,6 +446,13 @@ pub async fn post_pair(
     headers: HeaderMap,
     Form(form): Form<PairForm>,
 ) -> Response {
+    if form.pair_v != Some(2) {
+        return html_response(
+            StatusCode::UPGRADE_REQUIRED,
+            render_pair_upgrade_required_html(),
+            &[],
+        );
+    }
     let Some(user_id) = verify_existing_session_user(&state, &headers) else {
         let cleared = clear_session_cookie(&state.config);
         return redirect_with_cookies("/account/login", &[cleared]);
@@ -459,21 +478,101 @@ pub async fn post_pair(
     let device_name = form.device_name.trim();
     let raw_token = generate_hex_token(32);
 
-    if let Err(err) =
-        state
+    let pair_id =
+        match state
             .store
-            .upsert_and_rotate_device(device_id, &user_id, device_name, &raw_token)
-    {
-        return match err {
-            crate::store::sqlite::StoreError::InvalidCredential => plain_no_store(
-                StatusCode::CONFLICT,
-                "failed to pair device (device_id belongs to another account)",
-            ),
-            _ => plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to pair device"),
+            .begin_device_pairing(device_id, &user_id, device_name, &raw_token, 300)
+        {
+            Ok(id) => id,
+            Err(crate::store::sqlite::StoreError::InvalidCredential) => {
+                return plain_no_store(
+                    StatusCode::CONFLICT,
+                    "failed to pair device (device_id belongs to another account)",
+                );
+            }
+            Err(crate::store::sqlite::StoreError::NotFound(_)) => {
+                return plain_no_store(
+                    StatusCode::FORBIDDEN,
+                    "device is revoked; reactivate or remove it in your account first",
+                );
+            }
+            Err(_) => {
+                return plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to pair device");
+            }
         };
-    }
-    let html = render_pair_postback_html(form.callback.trim(), form.state.trim(), &raw_token);
+    let html = render_pair_postback_html(
+        form.callback.trim(),
+        form.state.trim(),
+        &raw_token,
+        &pair_id,
+    );
     html_response(StatusCode::OK, html, &[])
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PairConfirmRequest {
+    pub pair_id: String,
+    pub device_id: String,
+    pub device_token: String,
+}
+
+/// `POST /account/pair/confirm`: finalizes a pending pairing once Desktop has saved the new token.
+pub async fn post_pair_confirm(
+    State(state): State<AccountState>,
+    Json(req): Json<PairConfirmRequest>,
+) -> Response {
+    let pair_id = req.pair_id.trim();
+    let device_id = req.device_id.trim();
+    let device_token = req.device_token.trim();
+    if pair_id.is_empty() || device_id.is_empty() || device_token.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "pair_id, device_id, and device_token are required" }),
+        );
+    }
+
+    match state
+        .store
+        .confirm_device_pairing(pair_id, device_id, device_token)
+    {
+        Ok(PairConfirmOutcome::Confirmed) => {
+            json_no_store(StatusCode::OK, serde_json::json!({ "status": "confirmed" }))
+        }
+        Ok(PairConfirmOutcome::AlreadyConfirmed) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({ "status": "already_confirmed" }),
+        ),
+        Ok(PairConfirmOutcome::NotFound) => json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "pending pairing not found" }),
+        ),
+        Ok(PairConfirmOutcome::InvalidCredential) => json_no_store(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "invalid pairing credential" }),
+        ),
+        Ok(PairConfirmOutcome::Expired) => json_no_store(
+            StatusCode::GONE,
+            serde_json::json!({ "error": "pairing session expired" }),
+        ),
+        Ok(PairConfirmOutcome::Revoked) => json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "device is revoked" }),
+        ),
+        Ok(PairConfirmOutcome::Conflict) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "device_id belongs to another account or pairing was superseded" }),
+        ),
+        Err(_) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "failed to confirm pairing" }),
+        ),
+    }
+}
+
+fn json_no_store(status: StatusCode, value: serde_json::Value) -> Response {
+    let mut resp = (status, Json(value)).into_response();
+    apply_security_headers(resp.headers_mut(), &[]);
+    resp
 }
 
 fn validate_pair_params(
@@ -934,6 +1033,7 @@ fn render_pair_confirm_html(
   <input type="hidden" name="device_id" value="{esc_id}">
   <input type="hidden" name="device_name" value="{esc_name}">
   <input type="hidden" name="callback" value="{esc_cb}">
+  <input type="hidden" name="pair_v" value="2">
   <input type="hidden" name="state" value="{esc_state}">
   <button type="submit" class="btn-full">Approve &amp; Connect</button>
 </form>
@@ -941,10 +1041,33 @@ fn render_pair_confirm_html(
     )
 }
 
-fn render_pair_postback_html(callback: &str, pair_state: &str, raw_token: &str) -> String {
+fn render_pair_upgrade_required_html() -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Desktop Update Required</title>
+<style>{PORTAL_CSS}</style>
+</head>
+<body><div class="auth-wrap">
+<div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
+<div class="card">
+<h2>Meldkin Desktop Update Required</h2>
+<p class="err">This version of Meldkin Desktop does not support two-phase pairing confirmation.</p>
+<p>Please update Meldkin Desktop (open Settings &rarr; Check for Updates, or download the latest release from GitHub) and try pairing again. Your existing device connection remains unchanged.</p>
+</div></div></body></html>"#
+    )
+}
+
+fn render_pair_postback_html(
+    callback: &str,
+    pair_state: &str,
+    raw_token: &str,
+    pair_id: &str,
+) -> String {
     let esc_cb = html_escape(callback);
     let esc_state = html_escape(pair_state);
     let esc_tok = html_escape(raw_token);
+    let esc_pair_id = html_escape(pair_id);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -959,6 +1082,7 @@ fn render_pair_postback_html(callback: &str, pair_state: &str, raw_token: &str) 
 <form id="pair-form" method="post" action="{esc_cb}">
   <input type="hidden" name="state" value="{esc_state}">
   <input type="hidden" name="device_token" value="{esc_tok}">
+  <input type="hidden" name="pair_id" value="{esc_pair_id}">
   <button type="submit" class="btn-full">Complete Connection</button>
 </form>
 </div></div>
@@ -1432,6 +1556,20 @@ mod tests {
             .expect("client");
         let base_url = format!("http://{addr}");
 
+        // Legacy v0.1.5 client without pair_v=2 is rejected with 426 Upgrade Required.
+        let legacy_pair = client
+            .get(format!("{base_url}/account/pair"))
+            .query(&[
+                ("device_id", "pair-dev-1"),
+                ("device_name", "Workstation"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+            ])
+            .send()
+            .await
+            .expect("legacy pair");
+        assert_eq!(legacy_pair.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+
         // Reject non-loopback callback.
         let bad_cb = client
             .get(format!("{base_url}/account/pair"))
@@ -1439,6 +1577,7 @@ mod tests {
                 ("device_id", "pair-dev-1"),
                 ("device_name", "Workstation"),
                 ("callback", "https://evil.example/pair/callback"),
+                ("pair_v", "2"),
                 ("state", "0123456789abcdef0123456789abcdef"),
             ])
             .send()
@@ -1453,6 +1592,7 @@ mod tests {
                 ("device_id", "pair-dev-1"),
                 ("device_name", "Workstation"),
                 ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("pair_v", "2"),
                 ("state", "0123456789abcdef0123456789abcdef"),
             ])
             .send()
@@ -1523,6 +1663,7 @@ mod tests {
                 ("device_id", "pair-dev-1"),
                 ("device_name", "Workstation"),
                 ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("pair_v", "2"),
                 ("state", "0123456789abcdef0123456789abcdef"),
                 ("csrf_token", pair_csrf.as_str()),
             ])
@@ -1542,6 +1683,7 @@ mod tests {
                 ("device_id", "pair-dev-1"),
                 ("device_name", "Workstation-Renamed"),
                 ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("pair_v", "2"),
                 ("state", "0123456789abcdef0123456789abcdef"),
                 ("csrf_token", pair_csrf.as_str()),
             ])
@@ -1618,6 +1760,7 @@ mod tests {
                 ("device_id", "pair-dev-new-user"),
                 ("device_name", "New-Laptop"),
                 ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("pair_v", "2"),
                 ("state", "0123456789abcdef0123456789abcdef"),
                 ("csrf_token", new_pair_csrf.as_str()),
             ])
@@ -1627,5 +1770,278 @@ mod tests {
         assert_eq!(new_post_pair.status(), reqwest::StatusCode::OK);
         let new_post_html = new_post_pair.text().await.expect("new post pair html");
         assert!(new_post_html.contains("name=\"device_token\""));
+        assert!(new_post_html.contains("name=\"pair_id\""));
+    }
+
+    fn extract_hidden_input(html: &str, name: &str) -> String {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start = html.find(&marker).expect("hidden input") + marker.len();
+        let end = start + html[start..].find('"').expect("end quote");
+        html[start..end].to_owned()
+    }
+
+    #[tokio::test]
+    async fn two_phase_pairing_preserves_old_token_until_confirmed_and_handles_edge_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&dir.path().join("pair2.db")).expect("open db");
+        let user1 = store
+            .create_user("owner1@meldkin.dev", "very-strong-password")
+            .expect("user1");
+        let user2 = store
+            .create_user("owner2@meldkin.dev", "very-strong-password")
+            .expect("user2");
+        store
+            .register_device("dev-re-1", &user1.id, "Primary", "old-active-token")
+            .expect("dev1");
+
+        let cfg = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1".to_owned(),
+            jwt_secret: generate_hex_token(32),
+            db_path: dir.path().join("pair2.db"),
+            allowed_redirect_hosts: std::collections::HashSet::new(),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let hub = RoutingHub::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let router = crate::build_router(cfg, store.clone(), hub);
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let base_url = format!("http://{addr}");
+
+        // Login as user1.
+        let login_page = client
+            .get(format!("{base_url}/account/login"))
+            .send()
+            .await
+            .expect("login page");
+        let login_csrf_cookie = extract_cookie_pair(login_page.headers(), CSRF_COOKIE_NAME);
+        let login_csrf = extract_hidden_csrf(&login_page.text().await.unwrap());
+        let login_res = client
+            .post(format!("{base_url}/account/login"))
+            .header("cookie", &login_csrf_cookie)
+            .form(&[
+                ("email", "owner1@meldkin.dev"),
+                ("password", "very-strong-password"),
+                ("csrf_token", login_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("login");
+        let sess1 = extract_cookie_pair(login_res.headers(), SESSION_COOKIE_NAME);
+
+        // Open pair page and approve pairing.
+        let pair_page = client
+            .get(format!(
+                "{base_url}/account/pair?device_id=dev-re-1&device_name=Primary-V2&callback=http://127.0.0.1:18099/pair/callback&pair_v=2&state=0123456789abcdef0123456789abcdef"
+            ))
+            .header("cookie", &sess1)
+            .send()
+            .await
+            .expect("pair page");
+        let pair_csrf_cookie = extract_cookie_pair(pair_page.headers(), CSRF_COOKIE_NAME);
+        let pair_csrf = extract_hidden_csrf(&pair_page.text().await.unwrap());
+
+        // Legacy POST /account/pair without pair_v=2 returns 426 and keeps old token active.
+        let legacy_post = client
+            .post(format!("{base_url}/account/pair"))
+            .header("cookie", format!("{sess1}; {pair_csrf_cookie}"))
+            .form(&[
+                ("device_id", "dev-re-1"),
+                ("device_name", "Primary-V2"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+                ("csrf_token", pair_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("legacy post");
+        assert_eq!(legacy_post.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+        assert!(store
+            .verify_device_token("dev-re-1", "old-active-token")
+            .is_ok());
+
+        let post_pair = client
+            .post(format!("{base_url}/account/pair"))
+            .header("cookie", format!("{sess1}; {pair_csrf_cookie}"))
+            .form(&[
+                ("device_id", "dev-re-1"),
+                ("device_name", "Primary-V2"),
+                ("callback", "http://127.0.0.1:18099/pair/callback"),
+                ("pair_v", "2"),
+                ("state", "0123456789abcdef0123456789abcdef"),
+                ("csrf_token", pair_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .expect("post pair");
+        assert_eq!(post_pair.status(), reqwest::StatusCode::OK);
+        let post_html = post_pair.text().await.unwrap();
+        let new_token = extract_hidden_input(&post_html, "device_token");
+        let pair_id = extract_hidden_input(&post_html, "pair_id");
+
+        // Before confirm (e.g., callback lost or config write failed): old token STILL works!
+        assert!(store
+            .verify_device_token("dev-re-1", "old-active-token")
+            .is_ok());
+        assert!(store.verify_device_token("dev-re-1", &new_token).is_err());
+
+        // Wrong credential on confirm -> 401 and old token remains valid.
+        let bad_confirm = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id,
+                "device_id": "dev-re-1",
+                "device_token": "wrong-token",
+            }))
+            .send()
+            .await
+            .expect("bad confirm");
+        assert_eq!(bad_confirm.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(store
+            .verify_device_token("dev-re-1", "old-active-token")
+            .is_ok());
+
+        // Valid confirm -> 200, new token becomes active, old token is rejected.
+        let ok_confirm = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id,
+                "device_id": "dev-re-1",
+                "device_token": new_token,
+            }))
+            .send()
+            .await
+            .expect("ok confirm");
+        assert_eq!(ok_confirm.status(), reqwest::StatusCode::OK);
+        assert!(store.verify_device_token("dev-re-1", &new_token).is_ok());
+        assert!(store
+            .verify_device_token("dev-re-1", "old-active-token")
+            .is_err());
+
+        // Idempotent retry while token is still active -> 200 already_confirmed.
+        let retry_confirm = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id,
+                "device_id": "dev-re-1",
+                "device_token": new_token,
+            }))
+            .send()
+            .await
+            .expect("retry confirm");
+        assert_eq!(retry_confirm.status(), reqwest::StatusCode::OK);
+        let retry_json: serde_json::Value = retry_confirm.json().await.unwrap();
+        assert_eq!(retry_json["status"], "already_confirmed");
+
+        // Start & confirm a newer pairing (pair_id_2, token_2) -> old pair_id must return 409 Conflict, NOT 200 already_confirmed.
+        let pair_id_2 = store
+            .begin_device_pairing("dev-re-1", &user1.id, "Primary-V2b", "newer-token-2", 300)
+            .expect("begin 2");
+        let ok_confirm_2 = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id_2,
+                "device_id": "dev-re-1",
+                "device_token": "newer-token-2",
+            }))
+            .send()
+            .await
+            .expect("confirm 2");
+        assert_eq!(ok_confirm_2.status(), reqwest::StatusCode::OK);
+
+        let stale_retry = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id,
+                "device_id": "dev-re-1",
+                "device_token": new_token,
+            }))
+            .send()
+            .await
+            .expect("stale retry");
+        assert_eq!(stale_retry.status(), reqwest::StatusCode::CONFLICT);
+        assert!(store
+            .verify_device_token("dev-re-1", "newer-token-2")
+            .is_ok());
+
+        // Expired pending pairing -> 410 Gone and existing token stays valid.
+        let exp_pair_id = store
+            .begin_device_pairing("dev-re-1", &user1.id, "Primary-V3", "exp-tok", -10)
+            .expect("begin expired");
+        let exp_confirm = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": exp_pair_id,
+                "device_id": "dev-re-1",
+                "device_token": "exp-tok",
+            }))
+            .send()
+            .await
+            .expect("exp confirm");
+        assert_eq!(exp_confirm.status(), reqwest::StatusCode::GONE);
+        assert!(store
+            .verify_device_token("dev-re-1", "newer-token-2")
+            .is_ok());
+
+        // Device belonging to another user -> 409 Conflict.
+        assert!(matches!(
+            store.begin_device_pairing("dev-re-1", &user2.id, "Hijack", "tok-u2", 300),
+            Err(crate::store::sqlite::StoreError::InvalidCredential)
+        ));
+
+        // Revoking a device cancels pending pairings, prevents accidental re-activation,
+        // and causes retry of previously confirmed pair_id_2 to return 403 Forbidden.
+        let pending_before_revoke = store
+            .begin_device_pairing("dev-re-1", &user1.id, "Primary-V4", "rev-tok", 300)
+            .expect("begin before revoke");
+        assert!(store.revoke_device(&user1.id, "dev-re-1").expect("revoke"));
+        let confirm_after_revoke = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pending_before_revoke,
+                "device_id": "dev-re-1",
+                "device_token": "rev-tok",
+            }))
+            .send()
+            .await
+            .expect("confirm after revoke");
+        assert_eq!(
+            confirm_after_revoke.status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let retry_confirmed_after_revoke = client
+            .post(format!("{base_url}/account/pair/confirm"))
+            .json(&serde_json::json!({
+                "pair_id": pair_id_2,
+                "device_id": "dev-re-1",
+                "device_token": "newer-token-2",
+            }))
+            .send()
+            .await
+            .expect("retry after revoke");
+        assert_eq!(
+            retry_confirmed_after_revoke.status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert!(store.verify_device_token("dev-re-1", "rev-tok").is_err());
+        assert!(store
+            .verify_device_token("dev-re-1", "newer-token-2")
+            .is_err());
     }
 }
