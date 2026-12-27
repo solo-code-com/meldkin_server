@@ -768,3 +768,325 @@ async fn unlimited_plan_bypasses_free_tier_limits_across_mcp_ws_and_feedback() {
     responder_handle.abort();
     drop(conn2);
 }
+
+#[tokio::test]
+async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
+    use meldkin_protocol::envelope::{DeviceRootSummary, WsMessage};
+    use meldkin_relay::oauth::token::sign_access_token_with_devices;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let db_path = tmp.path().join("multi-e2e.db");
+    let store = SqliteStore::open(&db_path).expect("open");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+        rate_limit_per_min: 100,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 0,
+        beta_signup_enabled: true,
+        admin_token: None,
+    });
+    let hub = RoutingHub::new();
+    let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+    let user = store
+        .create_user("multi@example.com", "pw-multi-123")
+        .expect("user");
+    store
+        .set_user_plan(&user.id, "unlimited")
+        .expect("unlimited");
+
+    // Two devices with identical display name ("Workstation") and identical root_id ("app"),
+    // plus a 3rd device NOT in the token allowlist, plus a legacy device (no roots in DeviceStatus).
+    store
+        .register_device("dev-m1", &user.id, "Workstation", "tok-m1")
+        .expect("dev-m1");
+    store
+        .register_device("dev-m2", &user.id, "Workstation", "tok-m2")
+        .expect("dev-m2");
+    store
+        .register_device("dev-unauth", &user.id, "Workstation", "tok-unauth")
+        .expect("dev-unauth");
+    store
+        .register_device("dev-legacy", &user.id, "LegacyPC", "tok-legacy")
+        .expect("dev-legacy");
+
+    let mut ws1 = connect_raw_ws(&ws_url, "dev-m1", "tok-m1").await;
+    let mut ws2 = connect_raw_ws(&ws_url, "dev-m2", "tok-m2").await;
+    let _ws_unauth = connect_raw_ws(&ws_url, "dev-unauth", "tok-unauth").await;
+    let mut ws_legacy = connect_raw_ws(&ws_url, "dev-legacy", "tok-legacy").await;
+
+    // dev-m1 reports roots: ["app", "only-m1"]; dev-m2 reports roots: ["app", "only-m2"];
+    // dev-legacy reports legacy DeviceStatus (roots: None).
+    for (ws, roots) in [
+        (
+            &mut ws1,
+            Some(vec![
+                DeviceRootSummary {
+                    id: "app".to_owned(),
+                    label: Some("repo-one".to_owned()),
+                },
+                DeviceRootSummary {
+                    id: "only-m1".to_owned(),
+                    label: Some("only-m1".to_owned()),
+                },
+            ]),
+        ),
+        (
+            &mut ws2,
+            Some(vec![
+                DeviceRootSummary {
+                    id: "app".to_owned(),
+                    label: Some("repo-two".to_owned()),
+                },
+                DeviceRootSummary {
+                    id: "only-m2".to_owned(),
+                    label: Some("only-m2".to_owned()),
+                },
+            ]),
+        ),
+        (&mut ws_legacy, None),
+    ] {
+        let status = serde_json::to_string(&WsMessage::DeviceStatus {
+            device_name: "Workstation".to_owned(),
+            roots_count: 2,
+            skills_enabled: 1,
+            roots,
+        })
+        .unwrap();
+        ws.send(WsMsg::Text(status.into())).await.unwrap();
+    }
+
+    // Spawn responders on ws1 and ws2 echoing which device handled the call and what root it saw.
+    let spawn_echo = |mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+                      tag: &'static str| {
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                if let Ok(WsMessage::McpRequest {
+                    relay_req_id,
+                    payload,
+                    ..
+                }) = serde_json::from_str::<WsMessage>(&txt)
+                {
+                    let rpc_id = payload.get("id").cloned().unwrap_or(json!(1));
+                    let root_seen = payload
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("root"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let resp = WsMessage::McpResponse {
+                        relay_req_id,
+                        payload: json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("{tag}:{root_seen}") }],
+                                "isError": false
+                            }
+                        }),
+                    };
+                    let _ = ws
+                        .send(WsMsg::Text(serde_json::to_string(&resp).unwrap().into()))
+                        .await;
+                }
+            }
+        })
+    };
+    let h1 = spawn_echo(ws1, "m1");
+    let h2 = spawn_echo(ws2, "m2");
+
+    // Wait briefly for DeviceStatus frames to be processed.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let jwt = sign_access_token_with_devices(
+        &config.jwt_secret,
+        &config.public_base_url,
+        &user.id,
+        "dev-m1",
+        vec![
+            "dev-m1".to_owned(),
+            "dev-m2".to_owned(),
+            "dev-legacy".to_owned(),
+        ],
+        "mcp:read",
+        vec![],
+    )
+    .expect("jwt");
+    let client = reqwest::Client::new();
+
+    // 1. list_roots synthesizes from RAM, distinguishing identical root_ids & legacy clients.
+    let lr_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_roots", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lr_text = lr_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let lr_parsed: Value = serde_json::from_str(lr_text).unwrap();
+    assert_eq!(lr_parsed["multi_device"], true);
+    let roots_arr = lr_parsed["roots"].as_array().unwrap();
+    assert!(roots_arr
+        .iter()
+        .any(|r| r["qualified_root"] == "dev-m1::app" && r["label"] == "repo-one"));
+    assert!(roots_arr
+        .iter()
+        .any(|r| r["qualified_root"] == "dev-m2::app" && r["label"] == "repo-two"));
+    let devs_arr = lr_parsed["devices"].as_array().unwrap();
+    assert!(devs_arr
+        .iter()
+        .any(|d| d["device_id"] == "dev-legacy" && d["root_metadata"] == "unsupported_legacy"));
+
+    // 2. Ambiguous bare root "app" must be rejected with clear error.
+    let ambig_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "app", "path": "a.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ambig_resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ambiguous root"));
+
+    // 3. Qualified root routes cleanly to dev-m1 and dev-m2, stripping prefix before Desktop.
+    let m2_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-m2::app", "path": "a.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        m2_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        "m2:\"app\""
+    );
+
+    // 4. Unique bare root "only-m1" auto-routes to dev-m1.
+    let m1_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "only-m1", "path": "b.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        m1_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        "m1:\"only-m1\""
+    );
+
+    // 5. Rootless tool routes to default device (dev-m1).
+    let skill_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "list_skills", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        skill_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        "m1:null"
+    );
+
+    // 6. Unauthorized 3rd device cannot be targeted even with explicit device_id::root_id.
+    let unauth_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-unauth::app", "path": "x" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unauth_resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not authorized"));
+
+    // 7. Revoking dev-m2 immediately blocks calls to dev-m2 even with existing JWT.
+    assert!(store.revoke_device(&user.id, "dev-m2").unwrap());
+    hub.disconnect_device(&user.id, "dev-m2");
+    let revoked_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-m2::app", "path": "a.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(revoked_resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("revoked"));
+
+    h1.abort();
+    h2.abort();
+}

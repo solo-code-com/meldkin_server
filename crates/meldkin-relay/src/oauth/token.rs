@@ -26,10 +26,23 @@ pub struct AccessTokenClaims {
     pub iss: String,
     pub sub: String,
     pub dev: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devs: Vec<String>,
     pub scope: String,
     pub roots: Vec<String>,
     pub aud: String,
     pub exp: usize,
+}
+
+impl AccessTokenClaims {
+    /// Returns the explicit authorized device list (`devs`), or `[dev]` for single-device tokens.
+    pub fn authorized_devices(&self) -> Vec<&str> {
+        if self.devs.is_empty() {
+            vec![self.dev.as_str()]
+        } else {
+            self.devs.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,12 +89,26 @@ pub fn sign_access_token(
     scope: &str,
     roots: Vec<String>,
 ) -> Result<String, jsonwebtoken::errors::Error> {
+    sign_access_token_with_devices(secret, base_url, user_id, device_id, vec![], scope, roots)
+}
+
+/// Signs an HS256 JWT access token with an explicit authorized device allowlist (`devs`).
+pub fn sign_access_token_with_devices(
+    secret: &str,
+    base_url: &str,
+    user_id: &str,
+    device_id: &str,
+    allowed_devices: Vec<String>,
+    scope: &str,
+    roots: Vec<String>,
+) -> Result<String, jsonwebtoken::errors::Error> {
     let base = base_url.trim_end_matches('/');
     let exp = (now_unix_secs() + ACCESS_TOKEN_TTL_SECS) as usize;
     let claims = AccessTokenClaims {
         iss: base.to_owned(),
         sub: user_id.to_owned(),
         dev: device_id.to_owned(),
+        devs: allowed_devices,
         scope: scope.to_owned(),
         roots,
         aud: format!("{base}/mcp"),
@@ -170,6 +197,34 @@ fn handle_authorization_code(
         ));
     }
 
+    let requested_devices = if consumed.allowed_devices.is_empty() {
+        vec![consumed.device_id.clone()]
+    } else {
+        consumed.allowed_devices.clone()
+    };
+    let active_devices = state
+        .store
+        .filter_active_user_devices(&consumed.user_id, &requested_devices)
+        .map_err(|_| {
+            oauth_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to verify authorized devices",
+            )
+        })?;
+    if !active_devices.iter().any(|d| d == &consumed.device_id) {
+        return Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "authorized device has been revoked",
+        ));
+    }
+    let token_devs = if active_devices.len() > 1 || !consumed.allowed_devices.is_empty() {
+        active_devices.clone()
+    } else {
+        vec![]
+    };
+
     let refresh_token = generate_random_token();
     state
         .store
@@ -179,6 +234,7 @@ fn handle_authorization_code(
                 client_id: consumed.client_id,
                 user_id: consumed.user_id.clone(),
                 device_id: consumed.device_id.clone(),
+                allowed_devices: token_devs.clone(),
                 scope: consumed.scope.clone(),
                 allowed_roots: consumed.allowed_roots.clone(),
             },
@@ -192,11 +248,12 @@ fn handle_authorization_code(
             )
         })?;
 
-    let access_token = sign_access_token(
+    let access_token = sign_access_token_with_devices(
         &state.config.jwt_secret,
         &state.config.public_base_url,
         &consumed.user_id,
         &consumed.device_id,
+        token_devs,
         &consumed.scope,
         consumed.allowed_roots,
     )
@@ -243,11 +300,40 @@ fn handle_refresh_token(
             )
         })?;
 
-    let access_token = sign_access_token(
+    let requested_devices = if rotated.allowed_devices.is_empty() {
+        vec![rotated.device_id.clone()]
+    } else {
+        rotated.allowed_devices.clone()
+    };
+    let active_devices = state
+        .store
+        .filter_active_user_devices(&rotated.user_id, &requested_devices)
+        .map_err(|_| {
+            oauth_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to verify authorized devices",
+            )
+        })?;
+    if !active_devices.iter().any(|d| d == &rotated.device_id) {
+        return Err(oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "authorized device has been revoked",
+        ));
+    }
+    let token_devs = if active_devices.len() > 1 || !rotated.allowed_devices.is_empty() {
+        active_devices
+    } else {
+        vec![]
+    };
+
+    let access_token = sign_access_token_with_devices(
         &state.config.jwt_secret,
         &state.config.public_base_url,
         &rotated.user_id,
         &rotated.device_id,
+        token_devs,
         &rotated.scope,
         rotated.allowed_roots,
     )

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use meldkin_protocol::envelope::WsMessage;
+use meldkin_protocol::envelope::{
+    DeviceRootSummary, WsMessage, MAX_DEVICE_STATUS_ROOTS, MAX_ROOT_ID_BYTES, MAX_ROOT_LABEL_BYTES,
+};
 use meldkin_protocol::jsonrpc::ERR_DEVICE_OFFLINE;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -27,6 +29,18 @@ pub struct ClientConn {
     pub last_activity_ms: AtomicI64,
     pub disconnect_tx: watch::Sender<bool>,
     pub device_name: String,
+    pub roots: RwLock<Option<Vec<DeviceRootSummary>>>,
+}
+
+fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 impl ClientConn {
@@ -54,6 +68,33 @@ impl ClientConn {
 
     pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
         self.disconnect_tx.subscribe()
+    }
+
+    /// Updates bounded root metadata reported by the Desktop Client (`None` = legacy client).
+    pub fn update_roots(&self, roots: Option<Vec<DeviceRootSummary>>) {
+        let clamped = roots.map(|list| {
+            list.into_iter()
+                .take(MAX_DEVICE_STATUS_ROOTS)
+                .filter_map(|r| {
+                    let id = clamp_utf8_bytes(r.id.trim(), MAX_ROOT_ID_BYTES);
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = r
+                        .label
+                        .map(|l| clamp_utf8_bytes(l.trim(), MAX_ROOT_LABEL_BYTES))
+                        .filter(|l| !l.is_empty());
+                    Some(DeviceRootSummary { id, label })
+                })
+                .collect()
+        });
+        let mut guard = self.roots.write().unwrap_or_else(|e| e.into_inner());
+        *guard = clamped;
+    }
+
+    /// Returns a snapshot of reported root metadata (`None` if legacy client has not reported).
+    pub fn roots_snapshot(&self) -> Option<Vec<DeviceRootSummary>> {
+        self.roots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -111,6 +152,7 @@ impl RoutingHub {
             last_activity_ms: AtomicI64::new(now),
             disconnect_tx,
             device_name,
+            roots: RwLock::new(None),
         });
 
         let old_conn = {
@@ -152,6 +194,19 @@ impl RoutingHub {
             .keys()
             .filter(|(u, _)| u == user_id)
             .map(|(_, d)| d.clone())
+            .collect()
+    }
+
+    /// Returns a map of online `device_id -> Option<Vec<DeviceRootSummary>>` for `user_id`.
+    pub fn list_user_device_roots(
+        &self,
+        user_id: &str,
+    ) -> HashMap<String, Option<Vec<DeviceRootSummary>>> {
+        let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|((u, _), _)| u == user_id)
+            .map(|((_, d), conn)| (d.clone(), conn.roots_snapshot()))
             .collect()
     }
 

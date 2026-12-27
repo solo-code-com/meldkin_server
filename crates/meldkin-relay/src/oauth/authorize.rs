@@ -1,12 +1,12 @@
 //! OAuth 2.1 Authorization & Consent endpoint (`GET/POST /oauth/authorize`).
 
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::header::{
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -55,7 +55,49 @@ pub struct AuthorizeForm {
     #[serde(default)]
     pub device_id: String,
     #[serde(default)]
+    pub device_ids: Vec<String>,
+    #[serde(default)]
     pub allowed_roots: String,
+}
+
+fn parse_authorize_form(body: &[u8]) -> AuthorizeForm {
+    let mut form = AuthorizeForm {
+        client_id: String::new(),
+        redirect_uri: String::new(),
+        scope: String::new(),
+        state: String::new(),
+        code_challenge: String::new(),
+        code_challenge_method: String::new(),
+        csrf_token: String::new(),
+        email: String::new(),
+        password: String::new(),
+        device_id: String::new(),
+        device_ids: Vec::new(),
+        allowed_roots: String::new(),
+    };
+    for (k, v) in url::form_urlencoded::parse(body) {
+        match k.as_ref() {
+            "client_id" => form.client_id = v.into_owned(),
+            "redirect_uri" => form.redirect_uri = v.into_owned(),
+            "scope" => form.scope = v.into_owned(),
+            "state" => form.state = v.into_owned(),
+            "code_challenge" => form.code_challenge = v.into_owned(),
+            "code_challenge_method" => form.code_challenge_method = v.into_owned(),
+            "csrf_token" => form.csrf_token = v.into_owned(),
+            "email" => form.email = v.into_owned(),
+            "password" => form.password = v.into_owned(),
+            "device_id" => form.device_id = v.into_owned(),
+            "device_ids" => {
+                let id = v.trim().to_owned();
+                if !id.is_empty() && !form.device_ids.contains(&id) {
+                    form.device_ids.push(id);
+                }
+            }
+            "allowed_roots" => form.allowed_roots = v.into_owned(),
+            _ => {}
+        }
+    }
+    form
 }
 
 /// `GET /oauth/authorize`: validates client, exact `redirect_uri`, PKCE `S256`,
@@ -96,18 +138,29 @@ pub async fn get_authorize(
         &q.redirect_uri,
         &q.code_challenge,
     );
-    let (logged_in_email, devices, online_ids) =
+    let (logged_in_email, devices, online_ids, device_roots) =
         if let Some(uid) = verify_session_cookie(&headers, &state.config.jwt_secret) {
             if let Ok(Some(user)) = state.store.get_user_by_id(&uid) {
                 let mut devs = state.store.list_user_devices(&user.id).unwrap_or_default();
                 let online = state.hub.list_online_device_ids(&user.id);
+                let droots = state.hub.list_user_device_roots(&user.id);
                 sort_devices_online_first(&mut devs, &online);
-                (Some(user.email), devs, online)
+                (Some(user.email), devs, online, droots)
             } else {
-                (None, Vec::new(), std::collections::HashSet::new())
+                (
+                    None,
+                    Vec::new(),
+                    std::collections::HashSet::new(),
+                    std::collections::HashMap::new(),
+                )
             }
         } else {
-            (None, Vec::new(), std::collections::HashSet::new())
+            (
+                None,
+                Vec::new(),
+                std::collections::HashSet::new(),
+                std::collections::HashMap::new(),
+            )
         };
 
     let html = render_consent_html(
@@ -120,6 +173,7 @@ pub async fn get_authorize(
         &csrf_token,
         &devices,
         &online_ids,
+        &device_roots,
         logged_in_email.as_deref(),
         None,
     );
@@ -131,8 +185,9 @@ pub async fn get_authorize(
 pub async fn post_authorize(
     State(state): State<OAuthState>,
     headers: HeaderMap,
-    Form(form): Form<AuthorizeForm>,
+    body: Bytes,
 ) -> Response {
+    let form = parse_authorize_form(&body);
     if form.code_challenge_method != "S256" || form.code_challenge.trim().is_empty() {
         return plain_error(
             StatusCode::BAD_REQUEST,
@@ -182,6 +237,7 @@ pub async fn post_authorize(
             Ok(Ok(u)) => u,
             Ok(Err(_)) => {
                 let empty_online = std::collections::HashSet::new();
+                let empty_roots = std::collections::HashMap::new();
                 let html = render_consent_html(
                     &client.client_id,
                     &client.client_name,
@@ -192,6 +248,7 @@ pub async fn post_authorize(
                     &form.csrf_token,
                     &[],
                     &empty_online,
+                    &empty_roots,
                     None,
                     Some("Invalid email or password."),
                 );
@@ -216,12 +273,41 @@ pub async fn post_authorize(
         );
     }
     let online_ids = state.hub.list_online_device_ids(&user.id);
+    let device_roots = state.hub.list_user_device_roots(&user.id);
     sort_devices_online_first(&mut devices, &online_ids);
 
-    let selected_device_id = if form.device_id.trim().is_empty() {
-        if devices.len() == 1 {
-            devices[0].id.clone()
-        } else {
+    for dev_id in &form.device_ids {
+        if !devices.iter().any(|d| d.id == *dev_id) {
+            return plain_error(
+                StatusCode::FORBIDDEN,
+                "selected device_id does not belong to authenticated user",
+            );
+        }
+    }
+
+    let (selected_device_id, allowed_devices) = if !form.device_ids.is_empty() {
+        let candidate = form.device_id.trim();
+        let default_dev = if candidate.is_empty() {
+            if form.device_ids.len() == 1 {
+                form.device_ids[0].clone()
+            } else {
+                let html = render_consent_html(
+                    &client.client_id,
+                    &client.client_name,
+                    &form.redirect_uri,
+                    &normalize_scopes(&form.scope),
+                    &form.state,
+                    &form.code_challenge,
+                    &form.csrf_token,
+                    &devices,
+                    &online_ids,
+                    &device_roots,
+                    Some(&user.email),
+                    Some("Select a default device from the authorized devices."),
+                );
+                return html_response_with_cookie(StatusCode::OK, html, None);
+            }
+        } else if !form.device_ids.iter().any(|d| d == candidate) {
             let html = render_consent_html(
                 &client.client_id,
                 &client.client_name,
@@ -232,20 +318,52 @@ pub async fn post_authorize(
                 &form.csrf_token,
                 &devices,
                 &online_ids,
+                &device_roots,
                 Some(&user.email),
-                Some("Select a target device to authorize."),
+                Some("Default device must be included in the authorized devices."),
             );
             return html_response_with_cookie(StatusCode::OK, html, None);
-        }
+        } else {
+            candidate.to_owned()
+        };
+        let devs = if form.device_ids.len() > 1 {
+            form.device_ids.clone()
+        } else {
+            Vec::new()
+        };
+        (default_dev, devs)
     } else {
-        let candidate = form.device_id.trim();
-        if !devices.iter().any(|d| d.id == candidate) {
-            return plain_error(
-                StatusCode::FORBIDDEN,
-                "selected device_id does not belong to authenticated user",
-            );
-        }
-        candidate.to_owned()
+        let default_dev = if form.device_id.trim().is_empty() {
+            if devices.len() == 1 {
+                devices[0].id.clone()
+            } else {
+                let html = render_consent_html(
+                    &client.client_id,
+                    &client.client_name,
+                    &form.redirect_uri,
+                    &normalize_scopes(&form.scope),
+                    &form.state,
+                    &form.code_challenge,
+                    &form.csrf_token,
+                    &devices,
+                    &online_ids,
+                    &device_roots,
+                    Some(&user.email),
+                    Some("Select a target device to authorize."),
+                );
+                return html_response_with_cookie(StatusCode::OK, html, None);
+            }
+        } else {
+            let candidate = form.device_id.trim();
+            if !devices.iter().any(|d| d.id == candidate) {
+                return plain_error(
+                    StatusCode::FORBIDDEN,
+                    "selected device_id does not belong to authenticated user",
+                );
+            }
+            candidate.to_owned()
+        };
+        (default_dev, Vec::new())
     };
 
     let scope = normalize_scopes(&form.scope);
@@ -264,6 +382,7 @@ pub async fn post_authorize(
             client_id: client.client_id,
             user_id: user.id,
             device_id: selected_device_id,
+            allowed_devices,
             scope,
             allowed_roots,
             code_challenge: form.code_challenge,
@@ -338,6 +457,10 @@ fn render_consent_html(
     csrf_token: &str,
     devices: &[DeviceRecord],
     online_ids: &std::collections::HashSet<String>,
+    device_roots: &std::collections::HashMap<
+        String,
+        Option<Vec<meldkin_protocol::envelope::DeviceRootSummary>>,
+    >,
     logged_in_email: Option<&str>,
     error_msg: Option<&str>,
 ) -> String {
@@ -366,14 +489,44 @@ fn render_consent_html(
           <input type="text" name="device_id" placeholder="Device ID">
         </label>"#
             .to_owned()
+    } else if devices.len() == 1 {
+        let d = &devices[0];
+        let status_tag = if online_ids.contains(&d.id) {
+            "Online"
+        } else {
+            "Offline"
+        };
+        format!(
+            r#"<label>Device<select name="device_id"><option value="{}">{} [{}] ({})</option></select></label>"#,
+            html_escape(&d.id),
+            html_escape(&d.name),
+            status_tag,
+            html_escape(&d.id)
+        )
     } else {
+        let mut checks = String::new();
         let mut opts = String::new();
         for d in devices {
-            let status_tag = if online_ids.contains(&d.id) {
-                "Online"
-            } else {
-                "Offline"
+            let is_online = online_ids.contains(&d.id);
+            let status_tag = if is_online { "Online" } else { "Offline" };
+            let roots_hint = match device_roots.get(&d.id) {
+                Some(Some(rs)) if rs.is_empty() => "no roots".to_owned(),
+                Some(Some(rs)) => rs
+                    .iter()
+                    .map(|r| html_escape(&r.id))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Some(None) => "legacy client".to_owned(),
+                None => "offline".to_owned(),
             };
+            checks.push_str(&format!(
+                r#"<label class="dev-check"><input type="checkbox" name="device_ids" value="{}" checked> <span>{} [{}] ({}) — {}</span></label>"#,
+                html_escape(&d.id),
+                html_escape(&d.name),
+                status_tag,
+                html_escape(&d.id),
+                roots_hint
+            ));
             opts.push_str(&format!(
                 r#"<option value="{}">{} [{}] ({})</option>"#,
                 html_escape(&d.id),
@@ -382,7 +535,10 @@ fn render_consent_html(
                 html_escape(&d.id)
             ));
         }
-        format!(r#"<label>Device<select name="device_id">{opts}</select></label>"#)
+        format!(
+            r#"<div class="dev-list"><span class="lbl">Authorized Devices</span>{checks}</div>
+            <label>Default Device (for tools without a root parameter)<select name="device_id">{opts}</select></label>"#
+        )
     };
 
     format!(
@@ -406,6 +562,10 @@ fn render_consent_html(
     code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #09090b; border: 1px solid rgba(244, 244, 245, 0.08); padding: 2px 6px; border-radius: 5px; color: #10b981; }}
     label {{ display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; font-size: 13px; color: #a1a1aa; }}
     input, select {{ width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid #27272a; background: #09090b; color: #f4f4f5; font-size: 13px; }}
+    .dev-list {{ margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px; }}
+    .dev-list .lbl {{ font-size: 13px; color: #a1a1aa; }}
+    .dev-check {{ flex-direction: row; align-items: center; gap: 8px; margin: 0; font-size: 12px; color: #e4e4e7; }}
+    .dev-check input {{ width: auto; }}
     button {{ width: 100%; padding: 10px; border: none; border-radius: 6px; background: #10b981; color: #022c22; font-weight: 600; cursor: pointer; margin-top: 4px; }}
     .err {{ background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }}
   </style>

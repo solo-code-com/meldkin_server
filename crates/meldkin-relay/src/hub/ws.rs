@@ -165,8 +165,14 @@ async fn handle_ws_socket(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(msg) = serde_json::from_str::<WsMessage>(&text) {
                             match msg {
-                                WsMessage::Pong { .. } | WsMessage::DeviceStatus { .. } => {
+                                WsMessage::Pong { .. } => {
                                     conn.touch_pong();
+                                }
+                                WsMessage::DeviceStatus { roots, .. } => {
+                                    conn.touch_pong();
+                                    if roots.is_some() {
+                                        conn.update_roots(roots);
+                                    }
                                 }
                                 WsMessage::McpResponse { relay_req_id, payload } => {
                                     conn.touch_pong();

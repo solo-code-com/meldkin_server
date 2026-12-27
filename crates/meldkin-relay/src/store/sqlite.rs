@@ -63,6 +63,7 @@ pub struct AuthCodeInput {
     pub client_id: String,
     pub user_id: String,
     pub device_id: String,
+    pub allowed_devices: Vec<String>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
     pub code_challenge: String,
@@ -75,6 +76,7 @@ pub struct AuthCodeRecord {
     pub client_id: String,
     pub user_id: String,
     pub device_id: String,
+    pub allowed_devices: Vec<String>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
     pub code_challenge: String,
@@ -86,6 +88,7 @@ pub struct RefreshTokenRecord {
     pub client_id: String,
     pub user_id: String,
     pub device_id: String,
+    pub allowed_devices: Vec<String>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
 }
@@ -251,6 +254,7 @@ impl SqliteStore {
                 client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                allowed_devices_json TEXT NOT NULL DEFAULT '[]',
                 scope TEXT NOT NULL,
                 allowed_roots_json TEXT NOT NULL,
                 code_challenge TEXT NOT NULL,
@@ -264,6 +268,7 @@ impl SqliteStore {
                 client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                allowed_devices_json TEXT NOT NULL DEFAULT '[]',
                 scope TEXT NOT NULL,
                 allowed_roots_json TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
@@ -322,24 +327,25 @@ impl SqliteStore {
             "#,
         )?;
 
-        // Safe additive migration for existing databases created before `users.plan`.
-        let mut has_plan_col = false;
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
-            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for col in cols.flatten() {
-                if col == "plan" {
-                    has_plan_col = true;
-                    break;
-                }
-            }
-        }
-        if !has_plan_col {
-            conn.execute(
-                "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'",
-                [],
-            )?;
-        }
+        // Safe additive migrations for existing databases.
+        ensure_table_column(
+            &conn,
+            "users",
+            "plan",
+            "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'",
+        )?;
+        ensure_table_column(
+            &conn,
+            "oauth_auth_codes",
+            "allowed_devices_json",
+            "ALTER TABLE oauth_auth_codes ADD COLUMN allowed_devices_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_table_column(
+            &conn,
+            "oauth_refresh_tokens",
+            "allowed_devices_json",
+            "ALTER TABLE oauth_refresh_tokens ADD COLUMN allowed_devices_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
         Ok(())
     }
 
@@ -861,18 +867,20 @@ impl SqliteStore {
     pub fn create_auth_code(&self, input: AuthCodeInput) -> Result<(), StoreError> {
         let code_hash = sha256_hex(&input.raw_code);
         let allowed_roots_json = serde_json::to_string(&input.allowed_roots)?;
+        let allowed_devices_json = serde_json::to_string(&input.allowed_devices)?;
         let expires_at = now_unix_secs() + input.ttl_secs;
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO oauth_auth_codes
-             (code_hash, client_id, user_id, device_id, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+             (code_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at, used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
             params![
                 code_hash,
                 input.client_id,
                 input.user_id,
                 input.device_id,
+                allowed_devices_json,
                 input.scope,
                 allowed_roots_json,
                 input.code_challenge,
@@ -911,8 +919,8 @@ impl SqliteStore {
             return Err(StoreError::InvalidCredential);
         }
 
-        let row: (String, String, String, String, String, String, String) = tx.query_row(
-            "SELECT client_id, user_id, device_id, scope, allowed_roots_json, code_challenge, redirect_uri
+        let row: (String, String, String, String, String, String, String, String) = tx.query_row(
+            "SELECT client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, code_challenge, redirect_uri
              FROM oauth_auth_codes WHERE code_hash = ?1",
             params![code_hash],
             |r| {
@@ -924,20 +932,23 @@ impl SqliteStore {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )?;
         tx.commit()?;
 
-        let allowed_roots: Vec<String> = serde_json::from_str(&row.4)?;
+        let allowed_devices: Vec<String> = serde_json::from_str(&row.3)?;
+        let allowed_roots: Vec<String> = serde_json::from_str(&row.5)?;
         Ok(AuthCodeRecord {
             client_id: row.0,
             user_id: row.1,
             device_id: row.2,
-            scope: row.3,
+            allowed_devices,
+            scope: row.4,
             allowed_roots,
-            code_challenge: row.5,
-            redirect_uri: row.6,
+            code_challenge: row.6,
+            redirect_uri: row.7,
         })
     }
 
@@ -1260,6 +1271,24 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    /// Filters `device_ids` to those owned by `user_id` with `revoked_at IS NULL`.
+    pub fn filter_active_user_devices(
+        &self,
+        user_id: &str,
+        device_ids: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let active: std::collections::HashSet<String> = self
+            .list_user_devices(user_id)?
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        Ok(device_ids
+            .iter()
+            .filter(|id| active.contains(id.as_str()))
+            .cloned()
+            .collect())
+    }
+
     /// Inserts a new refresh token (stored as SHA-256 hash).
     pub fn create_refresh_token(
         &self,
@@ -1269,17 +1298,19 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let token_hash = sha256_hex(raw_token);
         let allowed_roots_json = serde_json::to_string(&record.allowed_roots)?;
+        let allowed_devices_json = serde_json::to_string(&record.allowed_devices)?;
         let expires_at = now_unix_secs() + ttl_secs;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+             (token_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
             params![
                 token_hash,
                 record.client_id,
                 record.user_id,
                 record.device_id,
+                allowed_devices_json,
                 record.scope,
                 allowed_roots_json,
                 expires_at
@@ -1316,17 +1347,26 @@ impl SqliteStore {
             return Err(StoreError::InvalidCredential);
         }
 
-        let row: (String, String, String, String, String) = tx.query_row(
-            "SELECT client_id, user_id, device_id, scope, allowed_roots_json
+        let row: (String, String, String, String, String, String) = tx.query_row(
+            "SELECT client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json
              FROM oauth_refresh_tokens WHERE token_hash = ?1",
             params![old_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
 
         tx.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+             (token_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
             params![
                 new_hash,
                 row.0,
@@ -1334,17 +1374,20 @@ impl SqliteStore {
                 row.2,
                 row.3,
                 row.4,
+                row.5,
                 now + ttl_secs
             ],
         )?;
         tx.commit()?;
 
-        let allowed_roots: Vec<String> = serde_json::from_str(&row.4)?;
+        let allowed_devices: Vec<String> = serde_json::from_str(&row.3)?;
+        let allowed_roots: Vec<String> = serde_json::from_str(&row.5)?;
         Ok(RefreshTokenRecord {
             client_id: row.0,
             user_id: row.1,
             device_id: row.2,
-            scope: row.3,
+            allowed_devices,
+            scope: row.4,
             allowed_roots,
         })
     }
@@ -1361,6 +1404,30 @@ pub fn sha256_hex(input: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn ensure_table_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<(), StoreError> {
+    let mut has_col = false;
+    {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols.flatten() {
+            if col == column {
+                has_col = true;
+                break;
+            }
+        }
+    }
+    if !has_col {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
 }
 
 /// Hashes a password using Argon2id with a random salt.
@@ -1444,6 +1511,7 @@ mod tests {
                 client_id: "client-1".to_owned(),
                 user_id: user.id.clone(),
                 device_id: "dev-1".to_owned(),
+                allowed_devices: vec![],
                 scope: "mcp:read".to_owned(),
                 allowed_roots: vec!["repo-a".to_owned()],
                 code_challenge: "challenge".to_owned(),
@@ -1500,6 +1568,7 @@ mod tests {
                     client_id: "cli-b".to_owned(),
                     user_id: user.id.clone(),
                     device_id: "dev-b".to_owned(),
+                    allowed_devices: vec![],
                     scope: "mcp:read".to_owned(),
                     allowed_roots: vec![],
                 },
