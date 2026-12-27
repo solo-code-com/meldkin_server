@@ -17,7 +17,6 @@ use meldkin_protocol::jsonrpc::ERR_DEVICE_OFFLINE;
 use meldkin_relay::build_router;
 use meldkin_relay::config::RelayConfig;
 use meldkin_relay::hub::state::RoutingHub;
-use meldkin_relay::oauth::token::sign_access_token;
 use meldkin_relay::store::sqlite::SqliteStore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -442,11 +441,18 @@ async fn reconnect_race_condition_and_cross_tenant_isolation() {
     // Connect User B socket to attempt cross-tenant injection.
     let mut conn_b = connect_raw_ws(&ws_url, "dev-b", "tok-b").await;
 
-    let jwt_a = sign_access_token(
+    let dev_a_gens = store
+        .active_device_oauth_gens(&user_a.id)
+        .expect("gens")
+        .into_iter()
+        .collect();
+    let jwt_a = meldkin_relay::oauth::token::sign_access_token_with_device_gens(
         &cfg.jwt_secret,
         &cfg.public_base_url,
         &user_a.id,
         "dev-a",
+        vec![],
+        dev_a_gens,
         "mcp:read",
         vec![],
     )
@@ -572,11 +578,18 @@ async fn anti_abuse_rate_limit_device_cap_and_idle_timeout() {
     drop(conn1);
 
     // 2. Rate limit on POST /mcp returns 429 + Retry-After on the 3rd request.
-    let jwt = sign_access_token(
+    let dev1_gens = store
+        .active_device_oauth_gens(&user.id)
+        .expect("gens")
+        .into_iter()
+        .collect();
+    let jwt = meldkin_relay::oauth::token::sign_access_token_with_device_gens(
         &config.jwt_secret,
         &config.public_base_url,
         &user.id,
         "dev-1",
+        vec![],
+        dev1_gens,
         "mcp:read",
         vec![],
     )
@@ -644,11 +657,18 @@ async fn unlimited_plan_bypasses_free_tier_limits_across_mcp_ws_and_feedback() {
         .expect("d2");
 
     let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
-    let jwt = sign_access_token(
+    let u1_gens = store
+        .active_device_oauth_gens(&user.id)
+        .expect("gens")
+        .into_iter()
+        .collect();
+    let jwt = meldkin_relay::oauth::token::sign_access_token_with_device_gens(
         &config.jwt_secret,
         &config.public_base_url,
         &user.id,
         "dev-u1",
+        vec![],
+        u1_gens,
         "mcp:read",
         vec![],
     )
@@ -772,7 +792,6 @@ async fn unlimited_plan_bypasses_free_tier_limits_across_mcp_ws_and_feedback() {
 #[tokio::test]
 async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
     use meldkin_protocol::envelope::{DeviceRootSummary, WsMessage};
-    use meldkin_relay::oauth::token::sign_access_token_with_devices;
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -912,7 +931,12 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
     // Wait briefly for DeviceStatus frames to be processed.
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-    let jwt = sign_access_token_with_devices(
+    let multi_gens: Vec<(String, i64)> = store
+        .active_device_oauth_gens(&user.id)
+        .expect("gens")
+        .into_iter()
+        .collect();
+    let jwt = meldkin_relay::oauth::token::sign_access_token_with_device_gens(
         &config.jwt_secret,
         &config.public_base_url,
         &user.id,
@@ -922,6 +946,7 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
             "dev-m2".to_owned(),
             "dev-legacy".to_owned(),
         ],
+        multi_gens.clone(),
         "mcp:read",
         vec![],
     )
@@ -960,12 +985,13 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
         .any(|d| d["device_id"] == "dev-legacy" && d["root_metadata"] == "unsupported_legacy"));
 
     // 1b. Multi-device token with only mcp:inbox MUST be denied on list_roots.
-    let inbox_only_jwt = sign_access_token_with_devices(
+    let inbox_only_jwt = meldkin_relay::oauth::token::sign_access_token_with_device_gens(
         &config.jwt_secret,
         &config.public_base_url,
         &user.id,
         "dev-m1",
         vec!["dev-m1".to_owned(), "dev-m2".to_owned()],
+        multi_gens,
         "mcp:inbox",
         vec![],
     )
@@ -1520,6 +1546,169 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
             "old OAuth token must stay revoked for dev-o2 after reactivate: {resp}"
         );
     }
+
+    // 1) Legacy JWT missing dev_gens must be rejected with 401 Unauthorized (never silently accepted).
+    let legacy_jwt = meldkin_relay::oauth::token::sign_access_token_with_devices(
+        &config.jwt_secret,
+        &config.public_base_url,
+        &user.id,
+        "dev-o1",
+        vec!["dev-o1".to_owned(), "dev-o2".to_owned()],
+        "mcp:read",
+        vec![],
+    )
+    .expect("legacy jwt");
+    let legacy_resp = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&legacy_jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "list_roots", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2) Revoke -> Delete -> Re-register with the exact same device_id ("dev-o2") must assign a new
+    //    monotonic oauth_gen so old access_token cannot regain access.
+    assert!(store.revoke_device(&user.id, "dev-o2").unwrap());
+    assert!(store.delete_revoked_device(&user.id, "dev-o2").unwrap());
+    store
+        .register_device("dev-o2", &user.id, "PC-Two-Reborn", "tok-o2-reborn")
+        .unwrap();
+    let _ws2_reborn = connect_raw_ws(&ws_url, "dev-o2", "tok-o2-reborn").await;
+    let reborn_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&access_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o2::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        reborn_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("revoked"),
+        "old JWT must not match deleted+re-registered device_id: {reborn_resp}"
+    );
+
+    // 3) Pending auth_code: authorize [dev-o1, dev-o2] (default dev-o1), then revoke & reactivate
+    //    secondary device dev-o2 BEFORE /oauth/token exchange -> exchanged token must NOT grant dev-o2.
+    let get_auth2 = client
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", "state-pending-revoke"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let csrf_cookie2 = get_auth2
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| s.split(';').next().map(str::to_owned))
+        .unwrap();
+    let html2 = get_auth2.text().await.unwrap();
+    let s2 = html2.find(marker).expect("csrf2") + marker.len();
+    let e2 = s2 + html2[s2..].find('"').expect("q2");
+    let csrf2 = html2[s2..e2].to_owned();
+
+    let form2 = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", "mcp:read")
+        .append_pair("state", "state-pending-revoke")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("csrf_token", &csrf2)
+        .append_pair("email", "oauth-multi@example.com")
+        .append_pair("password", "pw-oauth-multi-123")
+        .append_pair("device_ids", "dev-o1")
+        .append_pair("device_ids", "dev-o2")
+        .append_pair("device_id", "dev-o1")
+        .append_pair("allowed_roots", "")
+        .finish();
+    let post_auth2 = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, csrf_cookie2)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form2)
+        .send()
+        .await
+        .unwrap();
+    let loc2 = post_auth2
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let code2 = reqwest::Url::parse(loc2)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    // Revoke & reactivate secondary device dev-o2 before code2 is exchanged.
+    assert!(store.revoke_device(&user.id, "dev-o2").unwrap());
+    assert!(store.reactivate_device(&user.id, "dev-o2").unwrap());
+
+    let tok2: Value = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code2.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access2 = tok2["access_token"].as_str().unwrap();
+    let denied_o2: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(access2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o2::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        denied_o2["error"].is_object(),
+        "exchanged code2 must not grant dev-o2 after revoke+reactivate: {denied_o2}"
+    );
 
     h1.abort();
     h2.abort();

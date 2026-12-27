@@ -374,6 +374,22 @@ pub async fn post_authorize(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let active_gens = state
+        .store
+        .active_device_oauth_gens(&user.id)
+        .unwrap_or_default();
+    let allowed_device_gens: Vec<(String, i64)> = if allowed_devices.is_empty() {
+        active_gens
+            .get(&selected_device_id)
+            .map(|&g| vec![(selected_device_id.clone(), g)])
+            .unwrap_or_default()
+    } else {
+        allowed_devices
+            .iter()
+            .filter_map(|id| active_gens.get(id).map(|&g| (id.clone(), g)))
+            .collect()
+    };
+
     let raw_code = generate_random_token();
     if state
         .store
@@ -383,6 +399,7 @@ pub async fn post_authorize(
             user_id: user.id,
             device_id: selected_device_id,
             allowed_devices,
+            allowed_device_gens,
             scope,
             allowed_roots,
             code_challenge: form.code_challenge,

@@ -241,7 +241,15 @@ fn handle_authorization_code(
         })?;
     let active_devices: Vec<String> = requested_devices
         .into_iter()
-        .filter(|d| active_gens.contains_key(d))
+        .filter(|d| {
+            let Some(&cur_gen) = active_gens.get(d) else {
+                return false;
+            };
+            match consumed.allowed_device_gens.iter().find(|(id, _)| id == d) {
+                Some((_, expected_gen)) => cur_gen == *expected_gen,
+                None => consumed.allowed_device_gens.is_empty(),
+            }
+        })
         .collect();
     if !active_devices.iter().any(|d| d == &consumed.device_id) {
         return Err(oauth_err(

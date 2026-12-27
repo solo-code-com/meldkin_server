@@ -98,6 +98,10 @@ pub async fn mcp_http_handler(
         .into_iter()
         .map(str::to_owned)
         .collect();
+    if claims.dev_gens.is_empty() {
+        return unauthorized_response(&state.config.public_base_url);
+    }
+
     let active_gens = match state.store.active_device_oauth_gens(&claims.sub) {
         Ok(gens) => gens,
         Err(_) => {
@@ -117,10 +121,11 @@ pub async fn mcp_http_handler(
             let Some(&cur_gen) = active_gens.get(d.as_str()) else {
                 return false;
             };
-            match claims.dev_gens.iter().find(|(id, _)| id == *d) {
-                Some((_, expected_gen)) => cur_gen == *expected_gen,
-                None => true,
-            }
+            claims
+                .dev_gens
+                .iter()
+                .find(|(id, _)| id == *d)
+                .is_some_and(|(_, expected_gen)| cur_gen == *expected_gen)
         })
         .cloned()
         .collect();

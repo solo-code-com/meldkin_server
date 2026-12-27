@@ -64,6 +64,7 @@ pub struct AuthCodeInput {
     pub user_id: String,
     pub device_id: String,
     pub allowed_devices: Vec<String>,
+    pub allowed_device_gens: Vec<(String, i64)>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
     pub code_challenge: String,
@@ -77,6 +78,7 @@ pub struct AuthCodeRecord {
     pub user_id: String,
     pub device_id: String,
     pub allowed_devices: Vec<String>,
+    pub allowed_device_gens: Vec<(String, i64)>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
     pub code_challenge: String,
@@ -256,6 +258,7 @@ impl SqliteStore {
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
                 allowed_devices_json TEXT NOT NULL DEFAULT '[]',
+                allowed_device_gens_json TEXT NOT NULL DEFAULT '[]',
                 scope TEXT NOT NULL,
                 allowed_roots_json TEXT NOT NULL,
                 code_challenge TEXT NOT NULL,
@@ -263,6 +266,12 @@ impl SqliteStore {
                 expires_at INTEGER NOT NULL,
                 used_at INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS oauth_counters (
+                name TEXT PRIMARY KEY,
+                val INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO oauth_counters (name, val) VALUES ('device_oauth_gen', 1);
 
             CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
                 token_hash TEXT PRIMARY KEY,
@@ -346,6 +355,12 @@ impl SqliteStore {
             "oauth_auth_codes",
             "allowed_devices_json",
             "ALTER TABLE oauth_auth_codes ADD COLUMN allowed_devices_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_table_column(
+            &conn,
+            "oauth_auth_codes",
+            "allowed_device_gens_json",
+            "ALTER TABLE oauth_auth_codes ADD COLUMN allowed_device_gens_json TEXT NOT NULL DEFAULT '[]'",
         )?;
         ensure_table_column(
             &conn,
@@ -452,10 +467,11 @@ impl SqliteStore {
         let now = now_unix_secs();
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
+        let next_gen = next_device_oauth_gen(&tx)?;
         let affected = tx.execute(
-            "UPDATE devices SET revoked_at = ?1, oauth_gen = oauth_gen + 1
-             WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
-            params![now, device_id, user_id],
+            "UPDATE devices SET revoked_at = ?1, oauth_gen = ?2
+             WHERE id = ?3 AND user_id = ?4 AND revoked_at IS NULL",
+            params![now, next_gen, device_id, user_id],
         )?;
         if affected > 0 {
             tx.execute(
@@ -498,6 +514,35 @@ impl SqliteStore {
                  WHERE device_id = ?2 AND user_id = ?3 AND used_at IS NULL",
                 params![now, device_id, user_id],
             )?;
+            // Strip the revoked device from any pending multi-device auth codes too.
+            let multi_code_rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT code_hash, allowed_devices_json FROM oauth_auth_codes
+                     WHERE user_id = ?1 AND used_at IS NULL AND allowed_devices_json != '[]'",
+                )?;
+                let mapped = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                mapped.filter_map(Result::ok).collect()
+            };
+            for (code_hash, raw_json) in multi_code_rows {
+                if let Ok(mut devs) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                    let orig_len = devs.len();
+                    devs.retain(|d| d != device_id);
+                    if devs.len() != orig_len {
+                        let next_json = serde_json::to_string(&devs)?;
+                        if devs.is_empty() {
+                            tx.execute(
+                                "UPDATE oauth_auth_codes SET allowed_devices_json = ?1, used_at = ?2 WHERE code_hash = ?3",
+                                params![next_json, now, code_hash],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE oauth_auth_codes SET allowed_devices_json = ?1 WHERE code_hash = ?2",
+                                params![next_json, code_hash],
+                            )?;
+                        }
+                    }
+                }
+            }
             tx.execute(
                 "DELETE FROM pending_device_pairings
                  WHERE device_id = ?1 AND user_id = ?2 AND confirmed_at IS NULL",
@@ -624,9 +669,10 @@ impl SqliteStore {
             }
             Some(_) => return Err(StoreError::InvalidCredential),
             None => {
+                let next_gen = next_device_oauth_gen(&tx)?;
                 tx.execute(
-                    "INSERT INTO devices (id, user_id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![device_id, user_id, name, token_hash, now],
+                    "INSERT INTO devices (id, user_id, name, token_hash, oauth_gen, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![device_id, user_id, name, token_hash, next_gen, now],
                 )?;
             }
         }
@@ -781,10 +827,11 @@ impl SqliteStore {
                 }
             }
             None => {
+                let next_gen = next_device_oauth_gen(&tx)?;
                 tx.execute(
-                    "INSERT INTO devices (id, user_id, name, token_hash, revoked_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-                    params![device_id, user_id, device_name, expected_hash, now],
+                    "INSERT INTO devices (id, user_id, name, token_hash, oauth_gen, revoked_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                    params![device_id, user_id, device_name, expected_hash, next_gen, now],
                 )?;
             }
         }
@@ -808,12 +855,15 @@ impl SqliteStore {
     ) -> Result<DeviceRecord, StoreError> {
         let token_hash = sha256_hex(raw_device_token);
         let now = now_unix_secs();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO devices (id, user_id, name, token_hash, revoked_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-            params![device_id, user_id, name, token_hash, now],
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let next_gen = next_device_oauth_gen(&tx)?;
+        tx.execute(
+            "INSERT INTO devices (id, user_id, name, token_hash, oauth_gen, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+            params![device_id, user_id, name, token_hash, next_gen, now],
         )?;
+        tx.commit()?;
         Ok(DeviceRecord {
             id: device_id.to_owned(),
             user_id: user_id.to_owned(),
@@ -910,19 +960,21 @@ impl SqliteStore {
         let code_hash = sha256_hex(&input.raw_code);
         let allowed_roots_json = serde_json::to_string(&input.allowed_roots)?;
         let allowed_devices_json = serde_json::to_string(&input.allowed_devices)?;
+        let allowed_device_gens_json = serde_json::to_string(&input.allowed_device_gens)?;
         let expires_at = now_unix_secs() + input.ttl_secs;
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO oauth_auth_codes
-             (code_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+             (code_hash, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at, used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
             params![
                 code_hash,
                 input.client_id,
                 input.user_id,
                 input.device_id,
                 allowed_devices_json,
+                allowed_device_gens_json,
                 input.scope,
                 allowed_roots_json,
                 input.code_challenge,
@@ -961,8 +1013,18 @@ impl SqliteStore {
             return Err(StoreError::InvalidCredential);
         }
 
-        let row: (String, String, String, String, String, String, String, String) = tx.query_row(
-            "SELECT client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, code_challenge, redirect_uri
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = tx.query_row(
+            "SELECT client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, code_challenge, redirect_uri
              FROM oauth_auth_codes WHERE code_hash = ?1",
             params![code_hash],
             |r| {
@@ -975,22 +1037,25 @@ impl SqliteStore {
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )?;
         tx.commit()?;
 
         let allowed_devices: Vec<String> = serde_json::from_str(&row.3)?;
-        let allowed_roots: Vec<String> = serde_json::from_str(&row.5)?;
+        let allowed_device_gens: Vec<(String, i64)> = serde_json::from_str(&row.4)?;
+        let allowed_roots: Vec<String> = serde_json::from_str(&row.6)?;
         Ok(AuthCodeRecord {
             client_id: row.0,
             user_id: row.1,
             device_id: row.2,
             allowed_devices,
-            scope: row.4,
+            allowed_device_gens,
+            scope: row.5,
             allowed_roots,
-            code_challenge: row.6,
-            redirect_uri: row.7,
+            code_challenge: row.7,
+            redirect_uri: row.8,
         })
     }
 
@@ -1466,6 +1531,19 @@ pub fn sha256_hex(input: &str) -> String {
     out
 }
 
+fn next_device_oauth_gen(conn: &Connection) -> Result<i64, StoreError> {
+    conn.execute(
+        "UPDATE oauth_counters SET val = val + 1 WHERE name = 'device_oauth_gen'",
+        [],
+    )?;
+    let val: i64 = conn.query_row(
+        "SELECT val FROM oauth_counters WHERE name = 'device_oauth_gen'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(val)
+}
+
 fn ensure_table_column(
     conn: &Connection,
     table: &str,
@@ -1572,6 +1650,7 @@ mod tests {
                 user_id: user.id.clone(),
                 device_id: "dev-1".to_owned(),
                 allowed_devices: vec![],
+                allowed_device_gens: vec![],
                 scope: "mcp:read".to_owned(),
                 allowed_roots: vec!["repo-a".to_owned()],
                 code_challenge: "challenge".to_owned(),
