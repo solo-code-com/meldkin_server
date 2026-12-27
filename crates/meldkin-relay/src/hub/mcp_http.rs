@@ -7,7 +7,7 @@ use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use meldkin_protocol::envelope::WsMessage;
+use meldkin_protocol::envelope::{WsMessage, SCOPE_READ};
 use meldkin_protocol::jsonrpc::{
     JsonRpcError, JsonRpcId, JsonRpcResponse, ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST,
@@ -166,6 +166,18 @@ pub async fn mcp_http_handler(
     };
 
     if tool_name == Some("list_roots") {
+        if !claims.scope.split_whitespace().any(|s| s == SCOPE_READ) {
+            let _ = state
+                .store
+                .record_mcp_usage(&claims.sub, UsageOutcome::Error);
+            return Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::scope_denied(
+                    "missing required scope 'mcp:read' for tool 'list_roots'",
+                ),
+            ))
+            .into_response();
+        }
         let user_devices = state
             .store
             .list_user_devices(&claims.sub)
@@ -325,51 +337,16 @@ pub async fn mcp_http_handler(
             }
             (explicit_dev.to_owned(), next_payload)
         } else {
-            let mut matched = Vec::new();
-            for dev_id in &active_devices {
-                let qualified = format!("{dev_id}::{raw_root}");
-                let root_allowed = claims.roots.is_empty()
-                    || claims
-                        .roots
-                        .iter()
-                        .any(|ar| ar == &raw_root || ar == &qualified);
-                if !root_allowed {
-                    continue;
-                }
-                if let Some(conn) = state.hub.get_connection(&claims.sub, dev_id) {
-                    if let Some(roots) = conn.roots_snapshot() {
-                        if roots.iter().any(|r| r.id == raw_root) {
-                            matched.push(dev_id.clone());
-                        }
-                    }
-                }
-            }
-            if matched.len() > 1 {
-                return Json(JsonRpcResponse::err(
-                    rpc_id,
-                    JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        format!(
-                            "ambiguous root '{raw_root}' exists on multiple authorized devices; specify '<device_id>::{raw_root}'"
-                        ),
+            return Json(JsonRpcResponse::err(
+                rpc_id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!(
+                        "multi-device token requires '<device_id>::{raw_root}' (call list_roots for qualified_root)"
                     ),
-                ))
-                .into_response();
-            }
-            if matched.len() == 1 {
-                (matched.remove(0), payload.clone())
-            } else {
-                return Json(JsonRpcResponse::err(
-                    rpc_id,
-                    JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        format!(
-                            "root '{raw_root}' not found on online authorized devices; call list_roots or specify '<device_id>::{raw_root}'"
-                        ),
-                    ),
-                ))
-                .into_response();
-            }
+                ),
+            ))
+            .into_response();
         }
     } else {
         // Tools without `root` (or non-tool MCP requests) route to the token's default device.

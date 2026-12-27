@@ -959,7 +959,38 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
         .iter()
         .any(|d| d["device_id"] == "dev-legacy" && d["root_metadata"] == "unsupported_legacy"));
 
-    // 2. Ambiguous bare root "app" must be rejected with clear error.
+    // 1b. Multi-device token with only mcp:inbox MUST be denied on list_roots.
+    let inbox_only_jwt = sign_access_token_with_devices(
+        &config.jwt_secret,
+        &config.public_base_url,
+        &user.id,
+        "dev-m1",
+        vec!["dev-m1".to_owned(), "dev-m2".to_owned()],
+        "mcp:inbox",
+        vec![],
+    )
+    .expect("inbox jwt");
+    let denied_lr: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&inbox_only_jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "list_roots", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(denied_lr["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("mcp:read"));
+
+    // 2. Unqualified bare root "app" must be rejected in multi-device mode.
     let ambig_resp: Value = client
         .post(format!("{base_url}/mcp"))
         .bearer_auth(&jwt)
@@ -978,7 +1009,7 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
     assert!(ambig_resp["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("ambiguous root"));
+        .contains("requires '<device_id>::app'"));
 
     // 3. Qualified root routes cleanly to dev-m1 and dev-m2, stripping prefix before Desktop.
     let m2_resp: Value = client
@@ -1001,8 +1032,8 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
         "m2:\"app\""
     );
 
-    // 4. Unique bare root "only-m1" auto-routes to dev-m1.
-    let m1_resp: Value = client
+    // 4. Even a unique bare root "only-m1" is rejected in multi-device mode to prevent silent target switching when another machine goes offline.
+    let bare_m1_resp: Value = client
         .post(format!("{base_url}/mcp"))
         .bearer_auth(&jwt)
         .json(&json!({
@@ -1010,6 +1041,26 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
             "id": 4,
             "method": "tools/call",
             "params": { "name": "read_file", "arguments": { "root": "only-m1", "path": "b.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bare_m1_resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("requires '<device_id>::only-m1'"));
+
+    let m1_resp: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-m1::only-m1", "path": "b.txt" } }
         }))
         .send()
         .await
@@ -1086,6 +1137,357 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
         .as_str()
         .unwrap()
         .contains("revoked"));
+
+    // 8. When dev-m2 is offline (even before revoke), bare "app" must still be rejected and dev-m2::app must fail offline without falling back to dev-m1.
+    hub.disconnect_device(&user.id, "dev-m1");
+    let offline_m1: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-m1::app", "path": "a.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(offline_m1["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("offline"));
+
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test]
+async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
+    use meldkin_protocol::envelope::{DeviceRootSummary, WsMessage};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let db_path = tmp.path().join("oauth-multi-e2e.db");
+    let store = SqliteStore::open(&db_path).expect("open");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+        rate_limit_per_min: 100,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 0,
+        beta_signup_enabled: true,
+        admin_token: None,
+    });
+    let hub = RoutingHub::new();
+    let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ws_url = format!("{}/ws/client", base_url.replace("http://", "ws://"));
+
+    let user = store
+        .create_user("oauth-multi@example.com", "pw-oauth-multi-123")
+        .expect("user");
+    store
+        .set_user_plan(&user.id, "unlimited")
+        .expect("unlimited");
+    store
+        .register_device("dev-o1", &user.id, "PC-One", "tok-o1")
+        .expect("dev-o1");
+    store
+        .register_device("dev-o2", &user.id, "PC-Two", "tok-o2")
+        .expect("dev-o2");
+
+    let mut ws1 = connect_raw_ws(&ws_url, "dev-o1", "tok-o1").await;
+    let mut ws2 = connect_raw_ws(&ws_url, "dev-o2", "tok-o2").await;
+
+    for (ws, name, root_id) in [(&mut ws1, "PC-One", "proj"), (&mut ws2, "PC-Two", "proj")] {
+        let status = serde_json::to_string(&WsMessage::DeviceStatus {
+            device_name: name.to_owned(),
+            roots_count: 1,
+            skills_enabled: 1,
+            roots: Some(vec![DeviceRootSummary {
+                id: root_id.to_owned(),
+                label: Some(name.to_owned()),
+            }]),
+        })
+        .unwrap();
+        ws.send(WsMsg::Text(status.into())).await.unwrap();
+    }
+
+    let spawn_echo = |mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+                      tag: &'static str| {
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                if let Ok(WsMessage::McpRequest {
+                    relay_req_id,
+                    payload,
+                    ..
+                }) = serde_json::from_str::<WsMessage>(&txt)
+                {
+                    let rpc_id = payload.get("id").cloned().unwrap_or(json!(1));
+                    let root_seen = payload
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("root"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let resp = WsMessage::McpResponse {
+                        relay_req_id,
+                        payload: json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("{tag}:{root_seen}") }],
+                                "isError": false
+                            }
+                        }),
+                    };
+                    let _ = ws
+                        .send(WsMsg::Text(serde_json::to_string(&resp).unwrap().into()))
+                        .await;
+                }
+            }
+        })
+    };
+    let h1 = spawn_echo(ws1, "o1");
+    let h2 = spawn_echo(ws2, "o2");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let redirect_uri = "http://127.0.0.1:9999/cb";
+    let dcr: Value = client
+        .post(format!("{base_url}/oauth/register"))
+        .json(&json!({
+            "client_name": "Gemini Multi Test",
+            "redirect_uris": [redirect_uri],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = dcr["client_id"].as_str().unwrap().to_owned();
+
+    let verifier = "multi_device_pkce_verifier_0123456789abcdef";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let state_param = "state-multi-999";
+
+    let get_auth = client
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", state_param),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_auth.status(), reqwest::StatusCode::OK);
+    let csrf_cookie = get_auth
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| s.split(';').next().map(str::to_owned))
+        .unwrap();
+    let auth_html = get_auth.text().await.unwrap();
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = auth_html.find(marker).expect("csrf input") + marker.len();
+    let end = start + auth_html[start..].find('"').expect("csrf quote");
+    let csrf_token = auth_html[start..end].to_owned();
+
+    // Submit authorize form selecting BOTH dev-o1 and dev-o2, with dev-o1 as default.
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", "mcp:read")
+        .append_pair("state", state_param)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("csrf_token", &csrf_token)
+        .append_pair("email", "oauth-multi@example.com")
+        .append_pair("password", "pw-oauth-multi-123")
+        .append_pair("device_ids", "dev-o1")
+        .append_pair("device_ids", "dev-o2")
+        .append_pair("device_id", "dev-o1")
+        .append_pair("allowed_roots", "")
+        .finish();
+
+    let post_auth = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, csrf_cookie)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_auth.status(), reqwest::StatusCode::FOUND);
+    let loc = post_auth
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = reqwest::Url::parse(loc).unwrap();
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("code");
+    let ret_state = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state");
+    assert_eq!(ret_state, state_param);
+
+    // Exchange authorization code for access_token + refresh_token.
+    let tok_resp: Value = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access_token = tok_resp["access_token"].as_str().unwrap().to_owned();
+    let refresh_token = tok_resp["refresh_token"].as_str().unwrap().to_owned();
+
+    // Call list_roots + read_file on both devices using the exchanged access_token.
+    let lr: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&access_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_roots", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lr_json: Value =
+        serde_json::from_str(lr["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let roots_list = lr_json["roots"].as_array().unwrap();
+    assert!(roots_list
+        .iter()
+        .any(|r| r["qualified_root"] == "dev-o1::proj"));
+    assert!(roots_list
+        .iter()
+        .any(|r| r["qualified_root"] == "dev-o2::proj"));
+
+    for (qid, expected) in [("dev-o1::proj", "o1:proj"), ("dev-o2::proj", "o2:proj")] {
+        let rr: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&access_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "root": qid, "path": "x.txt" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            rr["result"]["content"][0]["text"].as_str().unwrap(),
+            expected
+        );
+    }
+
+    // Revoke dev-o2, refresh token, and verify dev-o2 is blocked while dev-o1 continues working.
+    assert!(store.revoke_device(&user.id, "dev-o2").unwrap());
+    hub.disconnect_device(&user.id, "dev-o2");
+    let ref_resp: Value = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let refreshed_access = ref_resp["access_token"].as_str().unwrap();
+
+    let o2_after_revoke: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(refreshed_access)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o2::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(o2_after_revoke["error"].is_object());
+
+    let o1_after_revoke: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(refreshed_access)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o1::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        o1_after_revoke["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        "o1:proj"
+    );
 
     h1.abort();
     h2.abort();
