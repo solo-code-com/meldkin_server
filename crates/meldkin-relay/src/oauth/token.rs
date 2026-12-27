@@ -245,17 +245,18 @@ fn handle_authorization_code(
             let Some(&cur_gen) = active_gens.get(d) else {
                 return false;
             };
-            match consumed.allowed_device_gens.iter().find(|(id, _)| id == d) {
-                Some((_, expected_gen)) => cur_gen == *expected_gen,
-                None => consumed.allowed_device_gens.is_empty(),
-            }
+            consumed
+                .allowed_device_gens
+                .iter()
+                .find(|(id, _)| id == d)
+                .is_some_and(|(_, expected_gen)| cur_gen == *expected_gen)
         })
         .collect();
     if !active_devices.iter().any(|d| d == &consumed.device_id) {
         return Err(oauth_err(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
-            "authorized device has been revoked",
+            "authorized device has been revoked or requires re-authorization",
         ));
     }
     let dev_gens: Vec<(String, i64)> = active_devices
@@ -366,17 +367,18 @@ fn handle_refresh_token(
             let Some(&cur_gen) = active_gens.get(d) else {
                 return false;
             };
-            match rotated.allowed_device_gens.iter().find(|(id, _)| id == d) {
-                Some((_, expected_gen)) => cur_gen == *expected_gen,
-                None => rotated.allowed_device_gens.is_empty(),
-            }
+            rotated
+                .allowed_device_gens
+                .iter()
+                .find(|(id, _)| id == d)
+                .is_some_and(|(_, expected_gen)| cur_gen == *expected_gen)
         })
         .collect();
     if !active_devices.iter().any(|d| d == &rotated.device_id) {
         return Err(oauth_err(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
-            "authorized device has been revoked",
+            "authorized device has been revoked or requires re-authorization",
         ));
     }
     let dev_gens: Vec<(String, i64)> = active_devices

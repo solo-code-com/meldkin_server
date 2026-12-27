@@ -1795,3 +1795,130 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
     h1.abort();
     h2.abort();
 }
+
+#[tokio::test]
+async fn legacy_vps_schema_migration_requires_reauth_for_unverified_tokens() {
+    use rusqlite::Connection;
+    use sha2::Digest;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("legacy-vps.db");
+
+    // Seed a database matching the pre-migration VPS schema (no oauth_gen, no allowed_devices_json,
+    // no allowed_device_gens_json, no oauth_counters) with a pre-existing refresh token.
+    {
+        let conn = Connection::open(&db_path).expect("open raw");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                plan TEXT NOT NULL DEFAULT 'free',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE devices (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                revoked_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE oauth_clients (
+                client_id TEXT PRIMARY KEY,
+                client_name TEXT NOT NULL,
+                redirect_uris_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE oauth_auth_codes (
+                code_hash TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                allowed_roots_json TEXT NOT NULL,
+                code_challenge TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER
+            );
+            CREATE TABLE oauth_refresh_tokens (
+                token_hash TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                allowed_roots_json TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            "#,
+        )
+        .expect("seed schema");
+
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 86_400;
+        let rt_hash = format!("{:x}", Sha256::digest(b"legacy-rt-raw"));
+
+        conn.execute(
+            "INSERT INTO users (id, email, password_hash, plan, created_at) VALUES ('u-leg', 'leg@example.com', 'hash', 'free', 1000)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, user_id, name, token_hash, revoked_at, created_at) VALUES ('dev-leg', 'u-leg', 'LegacyPC', 'tok-hash', NULL, 1000)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at) VALUES ('cli-leg', 'LegacyClient', '[\"http://127.0.0.1:9999/cb\"]', 1000)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, device_id, scope, allowed_roots_json, expires_at, revoked_at) VALUES (?1, 'cli-leg', 'u-leg', 'dev-leg', 'mcp:read', '[]', ?2, NULL)",
+            rusqlite::params![rt_hash, future_exp],
+        ).unwrap();
+    }
+
+    // Open with SqliteStore -> triggers migration, then start relay HTTP server.
+    let store = SqliteStore::open(&db_path).expect("migrate legacy db");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let config = Arc::new(RelayConfig {
+        bind_addr: addr.to_string(),
+        public_base_url: base_url.clone(),
+        jwt_secret: uuid::Uuid::new_v4().to_string(),
+        db_path,
+        allowed_redirect_hosts: HashSet::new(),
+        allow_localhost_redirect: true,
+        rate_limit_per_min: 100,
+        max_active_devices_per_user: 1,
+        ws_idle_timeout_secs: 0,
+        beta_signup_enabled: true,
+        admin_token: None,
+    });
+    let app = build_router(config, store, RoutingHub::new());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Pre-migration refresh token lacks verified device_gen -> must fail with invalid_grant
+    // so the client re-authorizes cleanly.
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "legacy-rt-raw"),
+            ("client_id", "cli-leg"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "invalid_grant");
+}
