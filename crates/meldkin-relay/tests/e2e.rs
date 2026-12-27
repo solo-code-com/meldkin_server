@@ -1710,6 +1710,88 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
         "exchanged code2 must not grant dev-o2 after revoke+reactivate: {denied_o2}"
     );
 
+    // 4) Interleaving race: simulate reading device gens during code exchange, then revoking +
+    //    reactivating dev-o2 BEFORE create_refresh_token persists the refresh token.
+    //    Refresh rotation must preserve dev-o2's captured gen so refresh still denies dev-o2
+    //    while keeping dev-o1 working.
+    let captured_gens: Vec<(String, i64)> = store
+        .active_device_oauth_gens(&user.id)
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _)| id == "dev-o1" || id == "dev-o2")
+        .collect();
+    assert!(store.revoke_device(&user.id, "dev-o2").unwrap());
+    assert!(store.reactivate_device(&user.id, "dev-o2").unwrap());
+    let _ws2_race = connect_raw_ws(&ws_url, "dev-o2", "tok-o2-reborn").await;
+    let race_rt = "rt-race-interleave-123";
+    store
+        .create_refresh_token(
+            race_rt,
+            &meldkin_relay::store::sqlite::RefreshTokenRecord {
+                client_id: client_id.clone(),
+                user_id: user.id.clone(),
+                device_id: "dev-o1".to_owned(),
+                allowed_devices: vec!["dev-o1".to_owned(), "dev-o2".to_owned()],
+                allowed_device_gens: captured_gens,
+                scope: "mcp:read".to_owned(),
+                allowed_roots: vec![],
+            },
+            3600,
+        )
+        .unwrap();
+    let race_ref: Value = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", race_rt),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let race_access = race_ref["access_token"].as_str().unwrap();
+    let race_o1: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(race_access)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o1::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        race_o1["result"]["content"][0]["text"].as_str().unwrap(),
+        "o1:proj"
+    );
+    let race_o2: Value = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(race_access)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": { "root": "dev-o2::proj", "path": "x.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        race_o2["error"].is_object(),
+        "interleaved revoke+reactivate before create_refresh_token must still deny dev-o2 after refresh: {race_o2}"
+    );
+
     h1.abort();
     h2.abort();
 }

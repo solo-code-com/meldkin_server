@@ -278,6 +278,7 @@ fn handle_authorization_code(
                 user_id: consumed.user_id.clone(),
                 device_id: consumed.device_id.clone(),
                 allowed_devices: token_devs.clone(),
+                allowed_device_gens: dev_gens.clone(),
                 scope: consumed.scope.clone(),
                 allowed_roots: consumed.allowed_roots.clone(),
             },
@@ -361,7 +362,15 @@ fn handle_refresh_token(
         })?;
     let active_devices: Vec<String> = requested_devices
         .into_iter()
-        .filter(|d| active_gens.contains_key(d))
+        .filter(|d| {
+            let Some(&cur_gen) = active_gens.get(d) else {
+                return false;
+            };
+            match rotated.allowed_device_gens.iter().find(|(id, _)| id == d) {
+                Some((_, expected_gen)) => cur_gen == *expected_gen,
+                None => rotated.allowed_device_gens.is_empty(),
+            }
+        })
         .collect();
     if !active_devices.iter().any(|d| d == &rotated.device_id) {
         return Err(oauth_err(

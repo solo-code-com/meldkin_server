@@ -91,6 +91,7 @@ pub struct RefreshTokenRecord {
     pub user_id: String,
     pub device_id: String,
     pub allowed_devices: Vec<String>,
+    pub allowed_device_gens: Vec<(String, i64)>,
     pub scope: String,
     pub allowed_roots: Vec<String>,
 }
@@ -279,6 +280,7 @@ impl SqliteStore {
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
                 allowed_devices_json TEXT NOT NULL DEFAULT '[]',
+                allowed_device_gens_json TEXT NOT NULL DEFAULT '[]',
                 scope TEXT NOT NULL,
                 allowed_roots_json TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
@@ -367,6 +369,12 @@ impl SqliteStore {
             "oauth_refresh_tokens",
             "allowed_devices_json",
             "ALTER TABLE oauth_refresh_tokens ADD COLUMN allowed_devices_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_table_column(
+            &conn,
+            "oauth_refresh_tokens",
+            "allowed_device_gens_json",
+            "ALTER TABLE oauth_refresh_tokens ADD COLUMN allowed_device_gens_json TEXT NOT NULL DEFAULT '[]'",
         )?;
         Ok(())
     }
@@ -1424,18 +1432,20 @@ impl SqliteStore {
         let token_hash = sha256_hex(raw_token);
         let allowed_roots_json = serde_json::to_string(&record.allowed_roots)?;
         let allowed_devices_json = serde_json::to_string(&record.allowed_devices)?;
+        let allowed_device_gens_json = serde_json::to_string(&record.allowed_device_gens)?;
         let expires_at = now_unix_secs() + ttl_secs;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+             (token_hash, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
             params![
                 token_hash,
                 record.client_id,
                 record.user_id,
                 record.device_id,
                 allowed_devices_json,
+                allowed_device_gens_json,
                 record.scope,
                 allowed_roots_json,
                 expires_at
@@ -1472,8 +1482,8 @@ impl SqliteStore {
             return Err(StoreError::InvalidCredential);
         }
 
-        let row: (String, String, String, String, String, String) = tx.query_row(
-            "SELECT client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json
+        let row: (String, String, String, String, String, String, String) = tx.query_row(
+            "SELECT client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json
              FROM oauth_refresh_tokens WHERE token_hash = ?1",
             params![old_hash],
             |r| {
@@ -1484,14 +1494,15 @@ impl SqliteStore {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )?;
 
         tx.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, allowed_devices_json, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+             (token_hash, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
             params![
                 new_hash,
                 row.0,
@@ -1500,19 +1511,22 @@ impl SqliteStore {
                 row.3,
                 row.4,
                 row.5,
+                row.6,
                 now + ttl_secs
             ],
         )?;
         tx.commit()?;
 
         let allowed_devices: Vec<String> = serde_json::from_str(&row.3)?;
-        let allowed_roots: Vec<String> = serde_json::from_str(&row.5)?;
+        let allowed_device_gens: Vec<(String, i64)> = serde_json::from_str(&row.4)?;
+        let allowed_roots: Vec<String> = serde_json::from_str(&row.6)?;
         Ok(RefreshTokenRecord {
             client_id: row.0,
             user_id: row.1,
             device_id: row.2,
             allowed_devices,
-            scope: row.4,
+            allowed_device_gens,
+            scope: row.5,
             allowed_roots,
         })
     }
@@ -1708,6 +1722,7 @@ mod tests {
                     user_id: user.id.clone(),
                     device_id: "dev-b".to_owned(),
                     allowed_devices: vec![],
+                    allowed_device_gens: vec![],
                     scope: "mcp:read".to_owned(),
                     allowed_roots: vec![],
                 },
