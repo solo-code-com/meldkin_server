@@ -1489,6 +1489,38 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
         "o1:proj"
     );
 
+    // Reactivating dev-o2 must NOT restore prior OAuth grants (neither old JWT nor refreshed JWT)
+    // until the user explicitly re-authorizes.
+    assert!(store.reactivate_device(&user.id, "dev-o2").unwrap());
+    let _ws2_reconnected = connect_raw_ws(&ws_url, "dev-o2", "tok-o2").await;
+    for (tok, req_id, expected_substr) in [
+        (access_token.as_str(), 5, "revoked"),
+        (refreshed_access, 6, "not authorized"),
+    ] {
+        let resp: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(tok)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "root": "dev-o2::proj", "path": "x.txt" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_substr),
+            "old OAuth token must stay revoked for dev-o2 after reactivate: {resp}"
+        );
+    }
+
     h1.abort();
     h2.abort();
 }

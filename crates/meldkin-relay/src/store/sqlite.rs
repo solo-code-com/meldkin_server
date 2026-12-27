@@ -238,6 +238,7 @@ impl SqliteStore {
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
+                oauth_gen INTEGER NOT NULL DEFAULT 1,
                 revoked_at INTEGER,
                 created_at INTEGER NOT NULL
             );
@@ -333,6 +334,12 @@ impl SqliteStore {
             "users",
             "plan",
             "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'",
+        )?;
+        ensure_table_column(
+            &conn,
+            "devices",
+            "oauth_gen",
+            "ALTER TABLE devices ADD COLUMN oauth_gen INTEGER NOT NULL DEFAULT 1",
         )?;
         ensure_table_column(
             &conn,
@@ -446,7 +453,7 @@ impl SqliteStore {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let affected = tx.execute(
-            "UPDATE devices SET revoked_at = ?1
+            "UPDATE devices SET revoked_at = ?1, oauth_gen = oauth_gen + 1
              WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
             params![now, device_id, user_id],
         )?;
@@ -454,6 +461,41 @@ impl SqliteStore {
             tx.execute(
                 "UPDATE oauth_refresh_tokens SET revoked_at = ?1
                  WHERE device_id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+                params![now, device_id, user_id],
+            )?;
+            // Strip the revoked device from any multi-device refresh tokens so Reactivate
+            // never silently restores prior OAuth grants without explicit re-authorization.
+            let multi_rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT token_hash, allowed_devices_json FROM oauth_refresh_tokens
+                     WHERE user_id = ?1 AND revoked_at IS NULL AND allowed_devices_json != '[]'",
+                )?;
+                let mapped = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                mapped.filter_map(Result::ok).collect()
+            };
+            for (tok_hash, raw_json) in multi_rows {
+                if let Ok(mut devs) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                    let orig_len = devs.len();
+                    devs.retain(|d| d != device_id);
+                    if devs.len() != orig_len {
+                        let next_json = serde_json::to_string(&devs)?;
+                        if devs.is_empty() {
+                            tx.execute(
+                                "UPDATE oauth_refresh_tokens SET allowed_devices_json = ?1, revoked_at = ?2 WHERE token_hash = ?3",
+                                params![next_json, now, tok_hash],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE oauth_refresh_tokens SET allowed_devices_json = ?1 WHERE token_hash = ?2",
+                                params![next_json, tok_hash],
+                            )?;
+                        }
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE oauth_auth_codes SET used_at = ?1
+                 WHERE device_id = ?2 AND user_id = ?3 AND used_at IS NULL",
                 params![now, device_id, user_id],
             )?;
             tx.execute(
@@ -1269,6 +1311,24 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let changed = conn.execute("DELETE FROM feedback_items WHERE id = ?1", params![id])?;
         Ok(changed > 0)
+    }
+
+    /// Returns `{ device_id -> oauth_gen }` for all active (`revoked_at IS NULL`) devices of `user_id`.
+    pub fn active_device_oauth_gens(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, oauth_gen FROM devices WHERE user_id = ?1 AND revoked_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, gen): (String, i64) = row?;
+            out.insert(id, gen);
+        }
+        Ok(out)
     }
 
     /// Filters `device_ids` to those owned by `user_id` with `revoked_at IS NULL`.

@@ -98,11 +98,8 @@ pub async fn mcp_http_handler(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let active_devices = match state
-        .store
-        .filter_active_user_devices(&claims.sub, &auth_devices_vec)
-    {
-        Ok(devs) => devs,
+    let active_gens = match state.store.active_device_oauth_gens(&claims.sub) {
+        Ok(gens) => gens,
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -114,6 +111,19 @@ pub async fn mcp_http_handler(
                 .into_response();
         }
     };
+    let active_devices: Vec<String> = auth_devices_vec
+        .iter()
+        .filter(|d| {
+            let Some(&cur_gen) = active_gens.get(d.as_str()) else {
+                return false;
+            };
+            match claims.dev_gens.iter().find(|(id, _)| id == *d) {
+                Some((_, expected_gen)) => cur_gen == *expected_gen,
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
 
     if claims.devs.is_empty() {
         if !active_devices.iter().any(|d| d == &claims.dev) {
