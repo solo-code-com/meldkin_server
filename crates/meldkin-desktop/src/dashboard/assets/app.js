@@ -633,6 +633,7 @@
   let currentProjectMemoryMarkdown = '';
   let pmRequestSeq = 0;
   let pmDirty = false;
+  let pmDraftRemoved = false;
   const PM_FIELD_IDS = ['pm-current-work', 'pm-next-step', 'pm-decisions', 'pm-verification'];
   PM_FIELD_IDS.forEach((id) => {
     const el = document.getElementById(id);
@@ -675,6 +676,9 @@
     document.getElementById('pm-decisions').value = rec.decisions_constraints || '';
     document.getElementById('pm-verification').value = rec.verification || '';
     pmDirty = false;
+    pmDraftRemoved = false;
+    const saveBtn = document.getElementById('pm-save-btn');
+    if (saveBtn) saveBtn.disabled = false;
 
     if (view.stale) {
       staleBanner.textContent = `Warning: Workspace Git state changed since this memory was saved (${view.stale_reason || 'branch or commit differs'}). Review and save again to update.`;
@@ -734,7 +738,56 @@
     const roots = data.roots || [];
     const select = document.getElementById('pm-root-select');
     const prev = select.value;
-    const kept = Boolean(prev && roots.some((r) => r.id === prev));
+    const prevWasRemovedDraft = prev === '__removed_draft__' || pmDraftRemoved;
+    const kept = Boolean(prev && prev !== '__removed_draft__' && roots.some((r) => r.id === prev));
+
+    if (!kept && pmDirty && prev && !prevWasRemovedDraft) {
+      pmDraftRemoved = true;
+      select.replaceChildren();
+      const lockedOpt = document.createElement('option');
+      lockedOpt.value = '__removed_draft__';
+      lockedOpt.textContent = `${prev} (removed — draft locked)`;
+      select.appendChild(lockedOpt);
+      roots.forEach((r) => {
+        const opt = document.createElement('option');
+        opt.value = r.id;
+        opt.textContent = `${r.id} (${r.path})`;
+        select.appendChild(opt);
+      });
+      select.value = '__removed_draft__';
+      const saveBtn = document.getElementById('pm-save-btn');
+      if (saveBtn) saveBtn.disabled = true;
+      const staleBanner = document.getElementById('pm-stale-banner');
+      if (staleBanner) {
+        staleBanner.textContent = `Root '${prev}' was removed. Saving is locked to protect other roots; select another root to discard this draft and load it.`;
+        staleBanner.classList.remove('hidden');
+      }
+      showToast('Selected root was removed — Save locked until you switch roots', true);
+      return;
+    }
+
+    if (prevWasRemovedDraft && pmDirty) {
+      const currentLockedLabel = select.options[0]
+        ? select.options[0].textContent
+        : 'Removed root (draft locked)';
+      select.replaceChildren();
+      const lockedOpt = document.createElement('option');
+      lockedOpt.value = '__removed_draft__';
+      lockedOpt.textContent = currentLockedLabel;
+      select.appendChild(lockedOpt);
+      roots.forEach((r) => {
+        const opt = document.createElement('option');
+        opt.value = r.id;
+        opt.textContent = `${r.id} (${r.path})`;
+        select.appendChild(opt);
+      });
+      select.value = '__removed_draft__';
+      const saveBtn = document.getElementById('pm-save-btn');
+      if (saveBtn) saveBtn.disabled = true;
+      return;
+    }
+
+    pmDraftRemoved = false;
     select.replaceChildren();
     if (roots.length === 0) {
       const opt = document.createElement('option');
@@ -754,24 +807,28 @@
     if (preserveOnRefresh && kept) {
       return;
     }
-    if (!kept && pmDirty) {
-      const saveBtn = document.getElementById('pm-save-btn');
-      if (saveBtn) saveBtn.disabled = roots.length === 0;
-      showToast('Selected root was removed — unsaved Project Memory draft kept in editor', true);
-      return;
-    }
     await loadProjectMemoryForSelectedRoot();
   }
 
   document.getElementById('pm-root-select').addEventListener('change', () => {
+    const val = document.getElementById('pm-root-select').value;
+    if (val === '__removed_draft__') {
+      const saveBtn = document.getElementById('pm-save-btn');
+      if (saveBtn) saveBtn.disabled = true;
+      return;
+    }
     pmDirty = false;
+    pmDraftRemoved = false;
     loadProjectMemoryForSelectedRoot().catch((err) => showToast(err.message, true));
   });
 
   document.getElementById('pm-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const rootId = document.getElementById('pm-root-select').value;
-    if (!rootId) return;
+    if (!rootId || rootId === '__removed_draft__' || pmDraftRemoved) {
+      showToast('Cannot save: selected root was removed', true);
+      return;
+    }
     const seq = ++pmRequestSeq;
     try {
       const view = await api(`/api/project-memory/${encodeURIComponent(rootId)}`, {
