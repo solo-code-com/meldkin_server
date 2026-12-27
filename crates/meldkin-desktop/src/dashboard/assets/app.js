@@ -12,6 +12,10 @@
   let allSkills = [];
   let selectedInboxItem = null;
   let selectedInboxContent = '';
+  let lastRootsRevision = null;
+  let lastConfigRevision = null;
+  const dirtyConfigFields = new Set();
+  const CONFIG_EDITABLE_IDS = ['cfg-device-name', 'cfg-relay-url', 'cfg-device-token', 'skill-dirs-input'];
 
   async function api(path, options = {}) {
     const headers = Object.assign({}, options.headers || {}, {
@@ -119,18 +123,50 @@
     document.getElementById('endpoint-url').textContent = s.endpoint_url;
     document.getElementById('kpi-roots').textContent = String(s.roots_count ?? 0);
     document.getElementById('kpi-skills').textContent = String(s.skills_enabled_count ?? 0);
+
+    const nextRootsRev = typeof s.roots_revision === 'number' ? s.roots_revision : null;
+    const nextConfigRev = typeof s.config_revision === 'number' ? s.config_revision : null;
+    const rootsChanged =
+      lastRootsRevision !== null && nextRootsRev !== null && nextRootsRev !== lastRootsRevision;
+    const configChanged =
+      lastConfigRevision !== null && nextConfigRev !== null && nextConfigRev !== lastConfigRevision;
+    if (nextRootsRev !== null) lastRootsRevision = nextRootsRev;
+    if (nextConfigRev !== null) lastConfigRevision = nextConfigRev;
+
+    if (rootsChanged) {
+      Promise.all([loadRoots(), syncProjectMemoryRoots()]).catch(() => {});
+    }
+    if (configChanged) {
+      loadConfig(false).catch(() => {});
+    }
   }
 
-  async function loadConfig() {
+  function isFieldBeingEdited(id) {
+    const active = document.activeElement;
+    return (active && active.id === id) || dirtyConfigFields.has(id);
+  }
+
+  async function loadConfig(force = true) {
     const cfg = await api('/api/config');
+    if (force) {
+      dirtyConfigFields.clear();
+    }
     document.getElementById('cfg-device-id').value = cfg.device_id || '';
-    document.getElementById('cfg-device-name').value = cfg.device_name || '';
-    document.getElementById('cfg-relay-url').value = cfg.relay_url || '';
-    document.getElementById('cfg-device-token').value = '';
+    if (force || !isFieldBeingEdited('cfg-device-name')) {
+      document.getElementById('cfg-device-name').value = cfg.device_name || '';
+    }
+    if (force || !isFieldBeingEdited('cfg-relay-url')) {
+      document.getElementById('cfg-relay-url').value = cfg.relay_url || '';
+    }
+    if (force || !isFieldBeingEdited('cfg-device-token')) {
+      document.getElementById('cfg-device-token').value = '';
+    }
     document.getElementById('cfg-token-hint').textContent = cfg.has_device_token
       ? `(configured ${cfg.token_hint || ''})`
       : '(not configured)';
-    document.getElementById('skill-dirs-input').value = (cfg.skill_catalog_dirs || []).join('\n');
+    if (force || !isFieldBeingEdited('skill-dirs-input')) {
+      document.getElementById('skill-dirs-input').value = (cfg.skill_catalog_dirs || []).join('\n');
+    }
   }
 
   async function loadRoots() {
@@ -949,6 +985,12 @@
   }
 
   async function init() {
+    CONFIG_EDITABLE_IDS.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener('input', () => dirtyConfigFields.add(id));
+      }
+    });
     renderGuide('gemini');
     updateInboxToolbar();
     await Promise.all([loadStatus(), loadConfig(), loadRoots(), loadSkills(), loadSkillPacks(), loadModules(), loadAudit(), loadInbox()]);
