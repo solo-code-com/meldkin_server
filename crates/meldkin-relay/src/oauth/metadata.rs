@@ -1,23 +1,10 @@
 //! RFC 9728 Protected Resource Metadata and RFC 8414 Authorization Server Metadata.
 
-use std::sync::OnceLock;
-
 use axum::extract::State;
 use axum::Json;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::oauth::OAuthState;
-
-const ICON_PNG_BYTES: &[u8] = include_bytes!("../../assets/icon.png");
-
-fn logo_data_uri() -> &'static str {
-    static DATA_URI: OnceLock<String> = OnceLock::new();
-    DATA_URI
-        .get_or_init(|| format!("data:image/png;base64,{}", STANDARD.encode(ICON_PNG_BYTES)))
-        .as_str()
-}
 
 /// `GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/mcp`.
 pub async fn protected_resource_metadata(State(state): State<OAuthState>) -> Json<Value> {
@@ -39,7 +26,7 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> J
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
-        "logo_uri": logo_data_uri(),
+        "logo_uri": format!("{base}/icon.png"),
         "scopes_supported": ["mcp:read", "mcp:inbox"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -134,7 +121,6 @@ mod tests {
             .expect("bytes");
         let auth_val: Value = serde_json::from_slice(&auth_body).expect("json");
         let logo_uri = auth_val["logo_uri"].as_str().expect("logo_uri");
-        assert!(logo_uri.starts_with("data:image/png;base64,"));
-        assert!(logo_uri.len() > 100);
+        assert_eq!(logo_uri, "https://mcp.meldkin.com/icon.png");
     }
 }
