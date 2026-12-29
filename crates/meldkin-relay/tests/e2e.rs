@@ -1315,6 +1315,99 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state_param = "state-multi-999";
 
+    // 0. Two-step unauthenticated consent with 2 devices: first POST signs user in and sets
+    //    meldkin_session cookie while rendering device checkboxes; second POST (without email/pw)
+    //    uses that session cookie and succeeds.
+    let step1_get = client
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", state_param),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let step1_csrf_cookie = step1_get
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| s.split(';').next().map(str::to_owned))
+        .unwrap();
+    let step1_html = step1_get.text().await.unwrap();
+    let step1_s = step1_html.find("name=\"csrf_token\" value=\"").unwrap() + 25;
+    let step1_e = step1_s + step1_html[step1_s..].find('"').unwrap();
+    let step1_csrf = &step1_html[step1_s..step1_e];
+
+    let step1_post = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, &step1_csrf_cookie)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("scope", "mcp:read"),
+            ("state", state_param),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("csrf_token", step1_csrf),
+            ("email", "oauth-multi@example.com"),
+            ("password", "pw-oauth-multi-123"),
+            ("device_id", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(step1_post.status(), reqwest::StatusCode::OK);
+    let sess_cookie = step1_post
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| {
+            let pair = s.split(';').next()?;
+            pair.starts_with("meldkin_acct_session=")
+                .then(|| pair.to_owned())
+        })
+        .expect(
+            "POST /oauth/authorize must set meldkin_session cookie when re-rendering device picker",
+        );
+    let step1_body = step1_post.text().await.unwrap();
+    assert!(step1_body.contains("Signed in as"));
+
+    let step2_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", "mcp:read")
+        .append_pair("state", state_param)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("csrf_token", step1_csrf)
+        .append_pair("device_ids", "dev-o1")
+        .append_pair("device_ids", "dev-o2")
+        .append_pair("device_id", "dev-o1")
+        .append_pair("allowed_roots", "")
+        .finish();
+    let step2_post = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{step1_csrf_cookie}; {sess_cookie}"),
+        )
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(step2_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(step2_post.status(), reqwest::StatusCode::FOUND);
+
     let get_auth = client
         .get(format!("{base_url}/oauth/authorize"))
         .query(&[

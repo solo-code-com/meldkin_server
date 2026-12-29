@@ -766,7 +766,7 @@ fn extract_client_ip(headers: &HeaderMap) -> &str {
         .unwrap_or("unknown")
 }
 
-fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
+pub(crate) fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
     let exp = now_unix_secs() + SESSION_TTL_SECS;
     let sig = hmac_sha256_b64(&config.jwt_secret, &format!("sess|{user_id}|{exp}"));
     let secure = secure_attr(&config.public_base_url);

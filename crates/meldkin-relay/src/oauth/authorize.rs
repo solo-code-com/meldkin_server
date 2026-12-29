@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::account::verify_session_cookie;
+use crate::account::{issue_session_cookie, verify_session_cookie};
 use crate::oauth::OAuthState;
 use crate::store::sqlite::{now_unix_secs, AuthCodeInput, DeviceRecord};
 
@@ -223,8 +223,8 @@ pub async fn post_authorize(
     let session_user = verify_session_cookie(&headers, &state.config.jwt_secret)
         .and_then(|uid| state.store.get_user_by_id(&uid).ok().flatten());
 
-    let user = if let Some(u) = session_user {
-        u
+    let (user, newly_signed_in_cookie) = if let Some(u) = session_user {
+        (u, None)
     } else {
         let store_clone = state.store.clone();
         let email = form.email.clone();
@@ -234,7 +234,10 @@ pub async fn post_authorize(
                 .await;
 
         match auth_res {
-            Ok(Ok(u)) => u,
+            Ok(Ok(u)) => {
+                let cookie = issue_session_cookie(&state.config, &u.id);
+                (u, Some(cookie))
+            }
             Ok(Err(_)) => {
                 let empty_online = std::collections::HashSet::new();
                 let empty_roots = std::collections::HashMap::new();
@@ -305,7 +308,11 @@ pub async fn post_authorize(
                     Some(&user.email),
                     Some("Select a default device from the authorized devices."),
                 );
-                return html_response_with_cookie(StatusCode::OK, html, None);
+                return html_response_with_cookie(
+                    StatusCode::OK,
+                    html,
+                    newly_signed_in_cookie.as_deref(),
+                );
             }
         } else if !form.device_ids.iter().any(|d| d == candidate) {
             let html = render_consent_html(
@@ -322,7 +329,11 @@ pub async fn post_authorize(
                 Some(&user.email),
                 Some("Default device must be included in the authorized devices."),
             );
-            return html_response_with_cookie(StatusCode::OK, html, None);
+            return html_response_with_cookie(
+                StatusCode::OK,
+                html,
+                newly_signed_in_cookie.as_deref(),
+            );
         } else {
             candidate.to_owned()
         };
@@ -351,7 +362,11 @@ pub async fn post_authorize(
                     Some(&user.email),
                     Some("Select a target device to authorize."),
                 );
-                return html_response_with_cookie(StatusCode::OK, html, None);
+                return html_response_with_cookie(
+                    StatusCode::OK,
+                    html,
+                    newly_signed_in_cookie.as_deref(),
+                );
             }
         } else {
             let candidate = form.device_id.trim();
