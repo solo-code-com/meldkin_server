@@ -154,6 +154,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/version", get(version_info))
         .route("/favicon.ico", get(serve_favicon_ico))
         .route("/icon.png", get(serve_icon_png))
         .route("/apple-touch-icon.png", get(serve_icon_png))
@@ -196,4 +197,58 @@ async fn http_access_log(req: Request, next: Next) -> Response {
     let latency_ms = started.elapsed().as_millis() as u64;
     tracing::info!(%method, path = %path, status, latency_ms, "http request");
     resp
+}
+
+async fn version_info() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": option_env!("MELDKIN_BUILD_COMMIT").unwrap_or("unknown"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn version_endpoint_reports_version_and_commit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("relay-version-test.db");
+        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1:0".to_owned(),
+            jwt_secret: "test-secret-for-version-endpoint-0123456789".to_owned(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let app = build_router(config, store, RoutingHub::new());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/version")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert!(json["commit"].is_string());
+    }
 }

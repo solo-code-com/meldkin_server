@@ -3,6 +3,8 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        MELDKIN_BUILD_COMMIT: ${MELDKIN_BUILD_COMMIT:-unknown}
     container_name: meldkin-relay
     restart: unless-stopped
     ports:

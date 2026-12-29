@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +27,32 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
+
+const CANARY_MARKER: &str = "CANARY_7f3a9e1d5b_payload_secret_marker";
+
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&self) -> Self::Writer {
+        LogBuffer(Arc::clone(&self.0))
+    }
+}
 
 async fn spawn_test_relay(
     tmp_dir: &std::path::Path,
@@ -62,6 +88,14 @@ async fn spawn_test_relay(
 
 #[tokio::test]
 async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
+    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(LogBuffer(Arc::clone(&log_buf)))
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new("meldkin_relay=trace"))
+        .try_init();
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let (base_url, _cfg, store, _hub) = spawn_test_relay(tmp.path()).await;
 
@@ -78,6 +112,7 @@ async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
         "Hello from local Meldkin workspace!",
     )
     .expect("hello.txt");
+    fs::write(ws_dir.join("canary.txt"), CANARY_MARKER).expect("canary.txt");
 
     let desktop_paths = AppPaths::from_data_dir(tmp.path().join("desktop-data"));
     let desktop_store = StateStore::load_or_init(desktop_paths).expect("desktop store");
@@ -368,6 +403,58 @@ async fn full_oauth_pkce_and_mcp_over_websocket_e2e() {
         .as_str()
         .expect("content text");
     assert!(text.contains("Hello from local Meldkin workspace!"));
+
+    // 9b. Read the canary file through the relay, then assert it never reaches logs or SQLite.
+    let canary_resp: Value = http_no_redirect
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "root": "ws", "path": "canary.txt" }
+            }
+        }))
+        .send()
+        .await
+        .expect("read_file canary")
+        .json()
+        .await
+        .expect("json");
+    let canary_text = canary_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("canary content text");
+    assert!(
+        canary_text.contains(CANARY_MARKER),
+        "canary must traverse the relay, got: {canary_text}"
+    );
+
+    let log_bytes = log_buf.lock().expect("log buffer lock").clone();
+    let log_text = String::from_utf8_lossy(&log_bytes);
+    assert!(
+        !log_text.contains(CANARY_MARKER),
+        "canary leaked into captured relay logs"
+    );
+    assert!(!log_text.is_empty(), "expected captured log output");
+    assert!(
+        log_text.contains("http request") || log_text.contains("connection"),
+        "expected http request or connection log line, got: {log_text}"
+    );
+
+    for name in ["relay-e2e.db", "relay-e2e.db-wal", "relay-e2e.db-shm"] {
+        let path = tmp.path().join(name);
+        if path.exists() {
+            let bytes = fs::read(&path).expect("read sqlite file");
+            assert!(
+                !bytes
+                    .windows(CANARY_MARKER.len())
+                    .any(|w| w == CANARY_MARKER.as_bytes()),
+                "canary leaked into {name}"
+            );
+        }
+    }
 
     // 10. Activate Kill Switch -> desktop disconnects -> DEVICE_OFFLINE < 50ms.
     kill_switch.set_killed(true);
