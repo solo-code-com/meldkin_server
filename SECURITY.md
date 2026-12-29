@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security issues privately via GitHub Security Advisories on `solo-code-com/meldkin`.
+Please report security issues privately via GitHub Security Advisories on `solo-code-com/meldkin_server`.
 
 ## Supported Versions
 

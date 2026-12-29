@@ -42,7 +42,7 @@
       sec_2_t: "SecretRedactor",
       sec_2_d: "Scans every outgoing text payload locally before transmission to mask API tokens, cloud keys, and private key blocks.",
       sec_3_t: "Zero-Payload Cloud Relay",
-      sec_3_d: "The relay forwards MCP frames over TLS in memory and never writes source code, prompts, or tool outputs to disk. Its source is public at github.com/solo-code-com/meldkin.",
+      sec_3_d: "The relay forwards MCP frames over TLS in memory and never writes source code, prompts, or tool outputs to disk. Its source is public at github.com/solo-code-com/meldkin_server.",
       wl_heading: "Request a Beta Invite",
       wl_sub: "Already have an invite code?",
       wl_activate: "Activate your Beta account here",
