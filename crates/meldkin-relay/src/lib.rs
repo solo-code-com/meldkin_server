@@ -223,7 +223,7 @@ mod tests {
         let config = Arc::new(RelayConfig {
             bind_addr: "127.0.0.1:0".to_owned(),
             public_base_url: "http://127.0.0.1:0".to_owned(),
-            jwt_secret: "test-secret-for-version-endpoint-0123456789".to_owned(),
+            jwt_secret: "test-secret-key".to_owned(),
             db_path,
             allowed_redirect_hosts: HashSet::new(),
             allow_localhost_redirect: true,
