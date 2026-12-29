@@ -8,6 +8,24 @@ export async function onRequestPost(context) {
       },
     });
 
+  const kv = context.env?.WAITLIST_KV;
+  if (kv && typeof kv.get === "function" && typeof kv.put === "function") {
+    try {
+      const ip = context.request.headers.get("CF-Connecting-IP") || "";
+      const minuteBucket = Math.floor(Date.now() / 60000);
+      const rlKey = `rl:${ip}:${minuteBucket}`;
+      const rawCount = await kv.get(rlKey);
+      const count = Number.parseInt(rawCount ?? "0", 10) || 0;
+      const nextCount = count + 1;
+      if (nextCount > 30) {
+        return json(429, { error: "Too many requests. Please try again later." });
+      }
+      await kv.put(rlKey, String(nextCount), { expirationTtl: 120 });
+    } catch {
+      // Skip throttle if KV read/write fails.
+    }
+  }
+
   let payload;
   try {
     payload = await context.request.json();
@@ -21,7 +39,8 @@ export async function onRequestPost(context) {
   }
 
   const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";
-  const aiClient = typeof payload?.ai_client === "string" ? payload.ai_client.trim() : "gemini";
+  const rawAiClient = typeof payload?.ai_client === "string" ? payload.ai_client.trim() : "";
+  const aiClient = rawAiClient.length > 0 && rawAiClient.length <= 32 ? rawAiClient : "gemini";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
     return json(400, { error: "Please enter a valid email address." });
   }
