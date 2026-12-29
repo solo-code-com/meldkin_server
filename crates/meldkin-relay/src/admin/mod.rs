@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::config::RelayConfig;
-use crate::hub::rate_limit::RateLimiter;
+use crate::hub::rate_limit::{extract_client_ip, RateLimiter};
 use crate::hub::state::RoutingHub;
 use crate::store::sqlite::{now_unix_secs, AdminStats, SqliteStore};
 
@@ -569,27 +569,6 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    if let Some(ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_owned();
-    }
-    if let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return forwarded.to_owned();
-    }
-    "unknown".to_owned()
 }
 
 fn secure_attr(config: &RelayConfig) -> &'static str {

@@ -20,7 +20,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::config::RelayConfig;
-use crate::hub::rate_limit::RateLimiter;
+use crate::hub::rate_limit::{extract_client_ip, RateLimiter};
 use crate::hub::state::RoutingHub;
 use crate::store::sqlite::{now_unix_secs, DeviceStatusRecord, PairConfirmOutcome, SqliteStore};
 
@@ -747,23 +747,6 @@ fn check_auth_rate_limits(
     let norm_email = email.trim().to_ascii_lowercase();
     limiter.check_and_record(&format!("{ip}|{norm_email}"), AUTH_RATE_LIMIT_PER_MIN)?;
     Ok(())
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> &str {
-    headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|raw| raw.split(',').next())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("unknown")
 }
 
 pub(crate) fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {

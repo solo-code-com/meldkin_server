@@ -830,6 +830,7 @@ mod tests {
                 config: cfg,
                 store,
                 hub: crate::hub::state::RoutingHub::new(),
+                rate_limiter: crate::hub::rate_limit::RateLimiter::new(),
             });
 
         let req = Request::builder()

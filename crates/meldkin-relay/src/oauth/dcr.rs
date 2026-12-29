@@ -9,8 +9,14 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::config::RelayConfig;
+use crate::hub::rate_limit::extract_client_ip;
 use crate::oauth::OAuthState;
 use crate::store::sqlite::OAuthClientRecord;
+
+const DCR_RATE_LIMIT_PER_MIN: u32 = 20;
+const MAX_REDIRECT_URIS: usize = 10;
+const MAX_REDIRECT_URI_CHARS: usize = 2048;
+const MAX_CLIENT_NAME_CHARS: usize = 100;
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterClientRequest {
@@ -84,8 +90,24 @@ fn is_host_allowed(host_lower: &str, allowed: &std::collections::HashSet<String>
 /// `POST /oauth/register` handler.
 pub async fn register_client(
     State(state): State<OAuthState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<RegisterClientRequest>,
 ) -> Result<(StatusCode, Json<RegisterClientResponse>), (StatusCode, Json<Value>)> {
+    let ip = extract_client_ip(&headers);
+    if let Err(retry_after) = state
+        .rate_limiter
+        .check_and_record(&format!("dcr:{ip}"), DCR_RATE_LIMIT_PER_MIN)
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "too_many_requests",
+                "error_description": "Too many client registrations. Please try again later.",
+                "retry_after": retry_after
+            })),
+        ));
+    }
+
     if req.redirect_uris.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -95,7 +117,24 @@ pub async fn register_client(
         ));
     }
 
+    if req.redirect_uris.len() > MAX_REDIRECT_URIS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": "invalid_redirect_uri", "error_description": "too many redirect_uris (max 10)" }),
+            ),
+        ));
+    }
+
     for uri in &req.redirect_uris {
+        if uri.chars().count() > MAX_REDIRECT_URI_CHARS {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "error": "invalid_redirect_uri", "error_description": "redirect_uri exceeds maximum length of 2048 characters" }),
+                ),
+            ));
+        }
         if let Err(msg) = validate_redirect_uri(uri, &state.config) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -104,11 +143,20 @@ pub async fn register_client(
         }
     }
 
+    let trimmed_name = req.client_name.as_deref().map(str::trim);
+    if let Some(name) = trimmed_name {
+        if name.chars().count() > MAX_CLIENT_NAME_CHARS {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "error": "invalid_client_metadata", "error_description": "client_name must not exceed 100 characters" }),
+                ),
+            ));
+        }
+    }
+
     let client_id = Uuid::new_v4().to_string();
-    let client_name = req
-        .client_name
-        .as_deref()
-        .map(str::trim)
+    let client_name = trimmed_name
         .filter(|s| !s.is_empty())
         .unwrap_or("MCP Web Client")
         .to_owned();
@@ -175,6 +223,7 @@ mod tests {
             config: cfg,
             store,
             hub: crate::hub::state::RoutingHub::new(),
+            rate_limiter: crate::hub::rate_limit::RateLimiter::new(),
         }
     }
 
@@ -248,5 +297,85 @@ mod tests {
         assert!(validate_redirect_uri("https://google.com.evil.example/cb", &cfg).is_err());
         cfg.allow_localhost_redirect = true;
         assert!(validate_redirect_uri("http://127.0.0.1:8080/cb", &cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dcr_rate_limits_per_ip_on_21st_request() {
+        let app = Router::new()
+            .route("/oauth/register", post(register_client))
+            .with_state(test_state(false));
+
+        for i in 0..20 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/register")
+                .header(CONTENT_TYPE, "application/json")
+                .header("cf-connecting-ip", "203.0.113.10")
+                .body(Body::from(
+                    r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                ))
+                .expect("req");
+            let resp = app.clone().oneshot(req).await.expect("resp");
+            assert_eq!(resp.status(), StatusCode::CREATED, "request {i} failed");
+        }
+
+        let limited_req = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .header("cf-connecting-ip", "203.0.113.10")
+            .body(Body::from(
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+            ))
+            .expect("req");
+        let limited_resp = app.oneshot(limited_req).await.expect("resp");
+        assert_eq!(limited_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn dcr_rejects_oversized_redirect_uris_and_long_client_name() {
+        let app = Router::new()
+            .route("/oauth/register", post(register_client))
+            .with_state(test_state(false));
+
+        let uris: Vec<String> = (0..11)
+            .map(|i| format!("https://claude.ai/cb/{i}"))
+            .collect();
+        let too_many_uris_body = serde_json::json!({
+            "client_name": "Claude",
+            "redirect_uris": uris,
+        })
+        .to_string();
+        let too_many_req = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(too_many_uris_body))
+            .expect("req");
+        assert_eq!(
+            app.clone()
+                .oneshot(too_many_req)
+                .await
+                .expect("resp")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let long_name = "a".repeat(101);
+        let long_name_body = serde_json::json!({
+            "client_name": long_name,
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        })
+        .to_string();
+        let long_name_req = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(long_name_body))
+            .expect("req");
+        assert_eq!(
+            app.oneshot(long_name_req).await.expect("resp").status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -45,12 +45,13 @@ use crate::store::sqlite::SqliteStore;
 
 /// Builds the complete `meldkin-relay` Axum router (OAuth 2.1, DCR, WS hub, and `/mcp`).
 pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHub) -> Router {
+    let rate_limiter = RateLimiter::new();
     let oauth_state = OAuthState {
         config: Arc::clone(&config),
         store: store.clone(),
         hub: hub.clone(),
+        rate_limiter: rate_limiter.clone(),
     };
-    let rate_limiter = RateLimiter::new();
     let hub_state = HubAppState {
         config: Arc::clone(&config),
         store: store.clone(),

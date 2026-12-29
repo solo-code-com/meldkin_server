@@ -6,22 +6,32 @@ use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 
-/// Extracts client IP behind Cloudflare Tunnel (`CF-Connecting-IP` -> `X-Forwarded-For` -> `"unknown"`).
+/// Extracts the client IP from proxy headers, without ever reading `X-Real-IP`.
+///
+/// Returns the first non-empty `CF-Connecting-IP` header value when present: Cloudflare
+/// overwrites that header on every proxied or tunneled request, and this holds both for a
+/// Cloudflare Tunnel to loopback and for a local reverse proxy that appends
+/// `X-Forwarded-For`. Otherwise falls back to the **last** non-empty comma-separated entry
+/// across all `X-Forwarded-For` header values (appended by the nearest proxy), so duplicate
+/// headers cannot hide the proxy-appended address. Earlier `X-Forwarded-For` entries are
+/// client-controlled and must not be trusted. Returns `"unknown"` when nothing usable is present.
 pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
-    if let Some(ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
+    if let Some(cf_ip) = headers
+        .get_all("cf-connecting-ip")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty())
     {
-        return ip.to_owned();
+        return cf_ip.to_owned();
     }
     if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .rfind(|part| !part.is_empty())
     {
         return xff.to_owned();
     }
@@ -119,5 +129,30 @@ mod tests {
         assert!(limiter.check_and_record("user-2", 3).is_ok());
         // Zero limit disables rate limiting.
         assert!(limiter.check_and_record("user-1", 0).is_ok());
+    }
+
+    #[test]
+    fn extract_client_ip_prefers_cf_connecting_ip_and_last_xff() {
+        // CF-Connecting-IP wins over a spoofed X-Real-IP and X-Forwarded-For.
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert("cf-connecting-ip", "9.9.9.9".parse().unwrap());
+        cf_headers.insert("x-real-ip", "8.8.8.8".parse().unwrap());
+        cf_headers.insert("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
+        assert_eq!(extract_client_ip(&cf_headers), "9.9.9.9");
+
+        // Duplicate X-Forwarded-For headers: the later header carries the proxy-appended IP.
+        let mut duplicate_xff_headers = HeaderMap::new();
+        duplicate_xff_headers.append("x-forwarded-for", "1.1.1.1".parse().unwrap());
+        duplicate_xff_headers.append("x-forwarded-for", "2.2.2.2, 4.4.4.4".parse().unwrap());
+        assert_eq!(extract_client_ip(&duplicate_xff_headers), "4.4.4.4");
+
+        // Only X-Real-IP set: never trusted.
+        let mut x_real_ip_only_headers = HeaderMap::new();
+        x_real_ip_only_headers.insert("x-real-ip", " 3.3.3.3 ".parse().unwrap());
+        assert_eq!(extract_client_ip(&x_real_ip_only_headers), "unknown");
+
+        // Empty headers.
+        let empty_headers = HeaderMap::new();
+        assert_eq!(extract_client_ip(&empty_headers), "unknown");
     }
 }

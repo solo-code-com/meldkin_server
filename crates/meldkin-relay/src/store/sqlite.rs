@@ -1584,6 +1584,26 @@ impl SqliteStore {
             allowed_roots,
         })
     }
+
+    /// Deletes expired rows from `oauth_auth_codes`, `pending_device_pairings`, and
+    /// `oauth_refresh_tokens`, returning the total number of deleted rows.
+    pub fn prune_expired(&self, now: i64) -> Result<u64, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deleted = 0usize;
+        deleted += conn.execute(
+            "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM pending_device_pairings WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM oauth_refresh_tokens WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(deleted as u64)
+    }
 }
 
 /// Computes lowercase hex SHA-256 digest.
@@ -1984,5 +2004,55 @@ mod tests {
         assert!(!store
             .set_user_plan("missing-user", "unlimited")
             .expect("missing user returns false"));
+    }
+
+    #[test]
+    fn prune_expired_deletes_expired_codes_pairings_and_refresh_tokens() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("prune.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+
+        let user = store
+            .create_user("prune@meldkin.dev", "strongpass123")
+            .expect("user");
+        store
+            .register_device("dev-prune", &user.id, "Desktop", "tok-prune")
+            .expect("device");
+        store
+            .insert_oauth_client(&OAuthClientRecord {
+                client_id: "cli-prune".to_owned(),
+                client_name: "Prune CLI".to_owned(),
+                redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            })
+            .expect("client");
+
+        let raw_conn = Connection::open(&db_path).expect("raw open");
+        raw_conn
+            .execute(
+                "INSERT INTO oauth_auth_codes
+                 (code_hash, client_id, user_id, device_id, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at)
+                 VALUES ('expired-code', 'cli-prune', ?1, 'dev-prune', 'mcp:read', '[]', 'chal', 'https://claude.ai/api/mcp/auth_callback', 1000)",
+                params![user.id],
+            )
+            .expect("insert expired auth code");
+        raw_conn
+            .execute(
+                "INSERT INTO pending_device_pairings
+                 (pair_id, device_id, user_id, device_name, new_token_hash, expires_at, created_at)
+                 VALUES ('expired-pair', 'dev-prune', ?1, 'Desktop', 'hash', 1000, 900)",
+                params![user.id],
+            )
+            .expect("insert expired pairing");
+        raw_conn
+            .execute(
+                "INSERT INTO oauth_refresh_tokens
+                 (token_hash, client_id, user_id, device_id, scope, allowed_roots_json, expires_at)
+                 VALUES ('expired-rt', 'cli-prune', ?1, 'dev-prune', 'mcp:read', '[]', 1000)",
+                params![user.id],
+            )
+            .expect("insert expired refresh token");
+
+        assert_eq!(store.prune_expired(2000).expect("first prune"), 3);
+        assert_eq!(store.prune_expired(2000).expect("second prune"), 0);
     }
 }

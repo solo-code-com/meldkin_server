@@ -41,6 +41,7 @@ async fn main() {
     };
 
     let hub = RoutingHub::new();
+    let prune_store = store.clone();
     let app = build_router(Arc::clone(&config), store, hub);
 
     let listener = match TcpListener::bind(&config.bind_addr).await {
@@ -56,6 +57,25 @@ async fn main() {
         public_base_url = %config.public_base_url,
         "meldkin-relay listening"
     );
+
+    tokio::spawn(async move {
+        loop {
+            let store = prune_store.clone();
+            match tokio::task::spawn_blocking(move || {
+                store.prune_expired(meldkin_relay::store::sqlite::now_unix_secs())
+            })
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => tracing::info!(rows = n, "pruned expired relay rows"),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "prune_expired failed"),
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "prune_expired task join failed")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
 
     if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(async {
