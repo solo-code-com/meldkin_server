@@ -1586,7 +1586,8 @@ impl SqliteStore {
     }
 
     /// Deletes expired rows from `oauth_auth_codes`, `pending_device_pairings`, and
-    /// `oauth_refresh_tokens`, returning the total number of deleted rows.
+    /// `oauth_refresh_tokens`, as well as unreferenced `oauth_clients` older than 90 days,
+    /// returning the total number of deleted rows.
     pub fn prune_expired(&self, now: i64) -> Result<u64, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut deleted = 0usize;
@@ -1601,6 +1602,14 @@ impl SqliteStore {
         deleted += conn.execute(
             "DELETE FROM oauth_refresh_tokens WHERE expires_at <= ?1",
             params![now],
+        )?;
+        let cutoff = now.saturating_sub(90 * 86_400);
+        deleted += conn.execute(
+            "DELETE FROM oauth_clients
+             WHERE created_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.client_id)
+               AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens t WHERE t.client_id = oauth_clients.client_id)",
+            params![cutoff],
         )?;
         Ok(deleted as u64)
     }
@@ -2054,5 +2063,67 @@ mod tests {
 
         assert_eq!(store.prune_expired(2000).expect("first prune"), 3);
         assert_eq!(store.prune_expired(2000).expect("second prune"), 0);
+    }
+
+    #[test]
+    fn prune_expired_removes_only_old_unreferenced_oauth_clients() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("prune_clients.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+
+        let user = store
+            .create_user("clients@meldkin.dev", "strongpass123")
+            .expect("user");
+        store
+            .register_device("dev-clients", &user.id, "Desktop", "tok-clients")
+            .expect("device");
+
+        store
+            .insert_oauth_client(&OAuthClientRecord {
+                client_id: "client-old-unused".to_owned(),
+                client_name: "Unused Client".to_owned(),
+                redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            })
+            .expect("insert client 1");
+        store
+            .insert_oauth_client(&OAuthClientRecord {
+                client_id: "client-old-referenced".to_owned(),
+                client_name: "Referenced Client".to_owned(),
+                redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            })
+            .expect("insert client 2");
+
+        let raw_conn = Connection::open(&db_path).expect("raw open");
+        raw_conn
+            .execute("UPDATE oauth_clients SET created_at = 1000", [])
+            .expect("backdate clients");
+        raw_conn
+            .execute(
+                "INSERT INTO oauth_auth_codes
+                 (code_hash, client_id, user_id, device_id, scope, allowed_roots_json, code_challenge, redirect_uri, expires_at)
+                 VALUES ('active-code', 'client-old-referenced', ?1, 'dev-clients', 'mcp:read', '[]', 'chal', 'https://claude.ai/api/mcp/auth_callback', 99999999)",
+                params![user.id],
+            )
+            .expect("insert active auth code");
+
+        assert_eq!(store.prune_expired(10_000_000).expect("prune clients"), 1);
+
+        let unused_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_clients WHERE client_id = 'client-old-unused'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query unused client");
+        let referenced_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_clients WHERE client_id = 'client-old-referenced'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query referenced client");
+
+        assert_eq!(unused_count, 0);
+        assert_eq!(referenced_count, 1);
     }
 }

@@ -92,7 +92,10 @@ async fn main() {
 fn run_seed_cli(args: &[String]) {
     if args.len() != 5 {
         eprintln!(
-            "Usage: meldkin-relay seed <email> <password> <device_id> <device_name> <device_token>"
+            "Usage: meldkin-relay seed <email> <password|-> <device_id> <device_name> <device_token>"
+        );
+        eprintln!(
+            "Pass '-' for <password|-> to read the password from stdin so it does not appear in the process list."
         );
         std::process::exit(2);
     }
@@ -106,14 +109,28 @@ fn run_seed_cli(args: &[String]) {
     });
 
     let email = &args[0];
-    let password = &args[1];
+    let password = if args[1] == "-" {
+        let mut line = String::new();
+        if let Err(err) = std::io::stdin().read_line(&mut line) {
+            eprintln!("failed to read password from stdin: {err}");
+            std::process::exit(2);
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        if trimmed.is_empty() {
+            eprintln!("password read from stdin is empty");
+            std::process::exit(2);
+        }
+        trimmed
+    } else {
+        args[1].clone()
+    };
     let device_id = &args[2];
     let device_name = &args[3];
     let device_token = &args[4];
 
-    let user = match store.authenticate_user(email, password) {
+    let user = match store.authenticate_user(email, &password) {
         Ok(u) => u,
-        Err(_) => store.create_user(email, password).unwrap_or_else(|err| {
+        Err(_) => store.create_user(email, &password).unwrap_or_else(|err| {
             eprintln!("failed to create user: {err}");
             std::process::exit(1);
         }),
