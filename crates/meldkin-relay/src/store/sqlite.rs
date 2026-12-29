@@ -629,6 +629,60 @@ impl SqliteStore {
         })
     }
 
+    /// Resets a user's password (Argon2id) and returns their email if the user exists.
+    pub fn set_user_password(
+        &self,
+        user_id: &str,
+        new_password: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let password_hash = hash_password(new_password)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let affected = conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![password_hash, user_id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let email: Option<String> = conn
+            .query_row(
+                "SELECT email FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(email)
+    }
+
+    /// Verifies `current_password` and updates `users.password_hash` to `new_password`.
+    pub fn change_user_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), StoreError> {
+        let stored_hash: String = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::InvalidCredential)?
+        };
+        if !verify_password(current_password, &stored_hash)? {
+            return Err(StoreError::InvalidCredential);
+        }
+        let next_hash = hash_password(new_password)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![next_hash, user_id],
+        )?;
+        Ok(())
+    }
+
     /// Looks up a user by ID (used when a verified session cookie is present).
     pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());

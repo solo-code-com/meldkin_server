@@ -76,6 +76,22 @@ pub struct UserPlanForm {
     pub csrf_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+fn generate_temp_password() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    format!(
+        "Mk-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
 fn default_max_uses() -> i64 {
     5
 }
@@ -354,10 +370,86 @@ pub async fn post_admin_set_user_plan(
     }
 }
 
+/// `POST /admin/users/{user_id}/reset-password`
+pub async fn post_admin_reset_user_password(
+    State(state): State<AdminState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ResetPasswordForm>,
+) -> Response {
+    if admin_enabled(&state.config).is_none() {
+        return not_found_no_store();
+    }
+    if !verify_admin_session(&state.config, &headers) {
+        return redirect_no_store("/admin/login");
+    }
+    if !verify_csrf_cookie(&state.config, &headers, "admin", &form.csrf_token) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid CSRF token");
+    }
+
+    let temp_pw = generate_temp_password();
+    let store_clone = state.store.clone();
+    let uid_clone = user_id.clone();
+    let pw_clone = temp_pw.clone();
+    let res =
+        tokio::task::spawn_blocking(move || store_clone.set_user_password(&uid_clone, &pw_clone))
+            .await;
+
+    match res {
+        Ok(Ok(Some(email))) => {
+            render_admin_page_with_reset(
+                &state,
+                StatusCode::OK,
+                None,
+                Some((&email, &temp_pw)),
+                None,
+            )
+            .await
+        }
+        Ok(Ok(None)) => {
+            render_admin_page(
+                &state,
+                StatusCode::NOT_FOUND,
+                None,
+                Some("User account not found."),
+            )
+            .await
+        }
+        Ok(Err(err)) => {
+            render_admin_page(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Some(&format!("Failed to reset user password: {err}")),
+            )
+            .await
+        }
+        Err(_) => {
+            render_admin_page(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Some("Password hashing task failed."),
+            )
+            .await
+        }
+    }
+}
+
 async fn render_admin_page(
     state: &AdminState,
     status: StatusCode,
     created_invite: Option<(&str, &str, i64)>,
+    error_msg: Option<&str>,
+) -> Response {
+    render_admin_page_with_reset(state, status, created_invite, None, error_msg).await
+}
+
+async fn render_admin_page_with_reset(
+    state: &AdminState,
+    status: StatusCode,
+    created_invite: Option<(&str, &str, i64)>,
+    reset_password: Option<(&str, &str)>,
     error_msg: Option<&str>,
 ) -> Response {
     let online_keys = state.hub.online_connection_keys();
@@ -371,7 +463,13 @@ async fn render_admin_page(
         }
     };
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin");
-    let html = render_admin_html(&csrf_token, &stats, created_invite, error_msg);
+    let html = render_admin_html(
+        &csrf_token,
+        &stats,
+        created_invite,
+        reset_password,
+        error_msg,
+    );
     html_response(status, html, Some(csrf_cookie))
 }
 
@@ -652,6 +750,7 @@ fn render_admin_html(
     csrf_token: &str,
     stats: &AdminStats,
     created_invite: Option<(&str, &str, i64)>,
+    reset_password: Option<(&str, &str)>,
     error_msg: Option<&str>,
 ) -> String {
     let esc_csrf = html_escape(csrf_token);
@@ -668,6 +767,16 @@ fn render_admin_html(
 </div>"#,
             html_escape(if label.is_empty() { "unlabeled" } else { label }),
             html_escape(code),
+        )
+    } else if let Some((email, temp_pw)) = reset_password {
+        format!(
+            r#"<div class="card notice">
+  <h3>Temporary Password Issued</h3>
+  <p>One-time temporary password for <code>{}</code> (will not be shown again; user should change it in <code>/account</code> after signing in):</p>
+  <p><code>{}</code></p>
+</div>"#,
+            html_escape(email),
+            html_escape(temp_pw),
         )
     } else {
         String::new()
@@ -715,7 +824,7 @@ fn render_admin_html(
             ("unlimited", "Upgrade Unlimited", "")
         };
         user_rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{plan_pill}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method="post" action="/admin/users/{esc_uid}/plan" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><input type="hidden" name="plan" value="{target_plan}"><button type="submit" class="{btn_cls}" style="padding:4px 8px;font-size:11px">{btn_label}</button></form></td></tr>"#,
+            r#"<tr><td>{}</td><td>{plan_pill}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td style="display:flex;gap:6px;flex-wrap:wrap"><form method="post" action="/admin/users/{esc_uid}/plan" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><input type="hidden" name="plan" value="{target_plan}"><button type="submit" class="{btn_cls}" style="padding:4px 8px;font-size:11px">{btn_label}</button></form><form method="post" action="/admin/users/{esc_uid}/reset-password" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary" style="padding:4px 8px;font-size:11px">Reset Password</button></form></td></tr>"#,
             html_escape(&u.email),
             u.device_count,
             online_pill,
@@ -1345,5 +1454,136 @@ mod tests {
         assert!(remaining.contains("dev-2"));
         assert!(*conn1.disconnect_tx.borrow());
         assert!(!*conn2.disconnect_tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn admin_resets_user_password_and_old_password_stops_working() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("admin-pw.db")).expect("open");
+        let user = store
+            .create_user("pwuser@meldkin.dev", "initial-pw-1234")
+            .expect("user");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "https://mcp.meldkin.com".to_owned(),
+            jwt_secret: "admin-pw-secret".to_owned(),
+            db_path: tmp.path().join("admin-pw.db"),
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: Some("admin-secret-pw".to_owned()),
+        });
+        let app = build_router(config, store.clone(), RoutingHub::new());
+
+        let login_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_csrf_cookie = extract_cookie_header(&login_page);
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let login_csrf = extract_hidden_csrf(&login_html);
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &login_csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-secret-pw&csrf_token={login_csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session_cookie = extract_cookie_header(&login_res);
+
+        let dash_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin")
+                    .header(COOKIE, &session_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dash_csrf_cookie = extract_cookie_header(&dash_res);
+        let dash_html = String::from_utf8(
+            to_bytes(dash_res.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let dash_csrf = extract_hidden_csrf(&dash_html);
+
+        let reset_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/users/{}/reset-password", user.id))
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_res.status(), StatusCode::OK);
+        let reset_html = String::from_utf8(
+            to_bytes(reset_res.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(reset_html.contains("Temporary Password Issued"));
+        let pw_marker = "<p><code>Mk-";
+        let pw_start = reset_html.find(pw_marker).expect("temp pw") + "<p><code>".len();
+        let pw_end = pw_start + reset_html[pw_start..].find("</code>").unwrap();
+        let temp_pw = &reset_html[pw_start..pw_end];
+
+        assert!(store
+            .authenticate_user("pwuser@meldkin.dev", "initial-pw-1234")
+            .is_err());
+        assert!(store
+            .authenticate_user("pwuser@meldkin.dev", temp_pw)
+            .is_ok());
+
+        // Missing user returns 404.
+        let not_found_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/users/nonexistent-id/reset-password")
+                    .header(COOKIE, format!("{session_cookie}; {dash_csrf_cookie}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={dash_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found_res.status(), StatusCode::NOT_FOUND);
     }
 }

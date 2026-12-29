@@ -250,7 +250,93 @@ pub async fn get_account(State(state): State<AccountState>, headers: HeaderMap) 
         return redirect_with_cookies("/account/login", &[cleared]);
     };
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
-    render_account_page(&state, &user_id, &csrf_token, None, &[csrf_cookie])
+    render_account_page(&state, &user_id, &csrf_token, None, None, &[csrf_cookie])
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordForm {
+    csrf_token: String,
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
+}
+
+/// `POST /account/password`
+pub async fn post_change_password(
+    State(state): State<AccountState>,
+    headers: HeaderMap,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let Some(user_id) = verify_existing_session_user(&state, &headers) else {
+        let cleared = clear_session_cookie(&state.config);
+        return redirect_with_cookies("/account/login", &[cleared]);
+    };
+    if !verify_csrf_cookie(
+        &headers,
+        &state.config.jwt_secret,
+        &user_id,
+        &form.csrf_token,
+    ) {
+        return plain_no_store(StatusCode::FORBIDDEN, "invalid or missing CSRF token");
+    }
+
+    let (next_csrf, csrf_cookie) = issue_csrf_cookie(&state.config, &user_id);
+    if form.new_password.len() < 8 || form.new_password.len() > 128 {
+        return render_account_page(
+            &state,
+            &user_id,
+            &next_csrf,
+            None,
+            Some((false, "New password must be 8 to 128 characters.")),
+            &[csrf_cookie],
+        );
+    }
+    if form.new_password != form.confirm_password {
+        return render_account_page(
+            &state,
+            &user_id,
+            &next_csrf,
+            None,
+            Some((false, "New password and confirmation do not match.")),
+            &[csrf_cookie],
+        );
+    }
+
+    let store_clone = state.store.clone();
+    let uid_clone = user_id.clone();
+    let cur = form.current_password.clone();
+    let next = form.new_password.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        store_clone.change_user_password(&uid_clone, &cur, &next)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => render_account_page(
+            &state,
+            &user_id,
+            &next_csrf,
+            None,
+            Some((true, "Password updated successfully.")),
+            &[csrf_cookie],
+        ),
+        Ok(Err(_)) => render_account_page(
+            &state,
+            &user_id,
+            &next_csrf,
+            None,
+            Some((false, "Current password is incorrect.")),
+            &[csrf_cookie],
+        ),
+        Err(_) => render_account_page(
+            &state,
+            &user_id,
+            &next_csrf,
+            None,
+            Some((false, "Failed to update password.")),
+            &[csrf_cookie],
+        ),
+    }
 }
 
 /// `POST /account/devices`
@@ -308,6 +394,7 @@ pub async fn post_create_device(
         &user_id,
         &next_csrf,
         Some((&device_id, &device_name, &raw_token)),
+        None,
         &[csrf_cookie],
     )
 }
@@ -630,6 +717,7 @@ fn render_account_page(
     user_id: &str,
     csrf_token: &str,
     created_device: Option<(&str, &str, &str)>,
+    password_notice: Option<(bool, &str)>,
     cookies: &[String],
 ) -> Response {
     let devices = state
@@ -644,6 +732,7 @@ fn render_account_page(
         &devices,
         &online_ids,
         created_device,
+        password_notice,
     );
     html_response(StatusCode::OK, html, cookies)
 }
@@ -1097,9 +1186,22 @@ fn render_account_html(
     devices: &[DeviceStatusRecord],
     online_ids: &std::collections::HashSet<String>,
     created_device: Option<(&str, &str, &str)>,
+    password_notice: Option<(bool, &str)>,
 ) -> String {
     let esc_endpoint = html_escape(mcp_endpoint);
     let esc_csrf = html_escape(csrf_token);
+
+    let pw_banner = match password_notice {
+        Some((true, msg)) => format!(
+            r#"<p style="color:#6ee7b7;font-size:13px">{}</p>"#,
+            html_escape(msg)
+        ),
+        Some((false, msg)) => format!(
+            r#"<p style="color:#fca5a5;font-size:13px">{}</p>"#,
+            html_escape(msg)
+        ),
+        None => String::new(),
+    };
 
     let created_banner = if let Some((id, name, raw_token)) = created_device {
         format!(
@@ -1185,6 +1287,17 @@ fn render_account_html(
 <div class="card">
   <h3>Your Devices</h3>
   <table><thead><tr><th>Name</th><th>Device ID</th><th>Status</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>
+</div>
+<div class="card">
+  <h3>Change Password</h3>
+  {pw_banner}
+  <form method="post" action="/account/password" class="form-row">
+    <input type="hidden" name="csrf_token" value="{esc_csrf}">
+    <input type="password" name="current_password" placeholder="Current password" required>
+    <input type="password" name="new_password" placeholder="New password (min 8 chars)" minlength="8" required>
+    <input type="password" name="confirm_password" placeholder="Confirm new password" minlength="8" required>
+    <button type="submit">Update Password</button>
+  </form>
 </div>
 </div></body></html>"#
     )
@@ -2043,5 +2156,128 @@ mod tests {
         assert!(store
             .verify_device_token("dev-re-1", "newer-token-2")
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn account_change_password_verifies_current_password_and_updates_hash() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("acct-pw.db")).expect("open");
+        let _user = store
+            .create_user("selfpw@meldkin.dev", "old-pass-1234")
+            .expect("user");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "https://mcp.meldkin.com".to_owned(),
+            jwt_secret: "acct-pw-secret".to_owned(),
+            db_path: tmp.path().join("acct-pw.db"),
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let app = build_router(config, store.clone(), RoutingHub::new());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let login_page = client
+            .get(format!("{base_url}/account/login"))
+            .send()
+            .await
+            .unwrap();
+        let login_csrf_cookie = extract_cookie_pair(login_page.headers(), CSRF_COOKIE_NAME);
+        let login_html = login_page.text().await.unwrap();
+        let login_csrf = extract_hidden_csrf(&login_html);
+
+        let login_resp = client
+            .post(format!("{base_url}/account/login"))
+            .header("cookie", &login_csrf_cookie)
+            .form(&[
+                ("email", "selfpw@meldkin.dev"),
+                ("password", "old-pass-1234"),
+                ("csrf_token", login_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::FOUND);
+        let sess_cookie = extract_cookie_pair(login_resp.headers(), SESSION_COOKIE_NAME);
+
+        let acct_page = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        let acct_csrf_cookie = extract_cookie_pair(acct_page.headers(), CSRF_COOKIE_NAME);
+        let acct_html = acct_page.text().await.unwrap();
+        let acct_csrf = extract_hidden_csrf(&acct_html);
+
+        // Wrong current password must not change password.
+        let bad_resp = client
+            .post(format!("{base_url}/account/password"))
+            .header("cookie", format!("{sess_cookie}; {acct_csrf_cookie}"))
+            .form(&[
+                ("csrf_token", acct_csrf.as_str()),
+                ("current_password", "wrong-pass"),
+                ("new_password", "new-pass-5678"),
+                ("confirm_password", "new-pass-5678"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(bad_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Current password is incorrect."));
+        assert!(store
+            .authenticate_user("selfpw@meldkin.dev", "old-pass-1234")
+            .is_ok());
+
+        // Re-fetch CSRF cookie for valid update.
+        let acct2 = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        let csrf_cookie2 = extract_cookie_pair(acct2.headers(), CSRF_COOKIE_NAME);
+        let csrf2 = extract_hidden_csrf(&acct2.text().await.unwrap());
+
+        let ok_resp = client
+            .post(format!("{base_url}/account/password"))
+            .header("cookie", format!("{sess_cookie}; {csrf_cookie2}"))
+            .form(&[
+                ("csrf_token", csrf2.as_str()),
+                ("current_password", "old-pass-1234"),
+                ("new_password", "new-pass-5678"),
+                ("confirm_password", "new-pass-5678"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(ok_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Password updated successfully."));
+        assert!(store
+            .authenticate_user("selfpw@meldkin.dev", "old-pass-1234")
+            .is_err());
+        assert!(store
+            .authenticate_user("selfpw@meldkin.dev", "new-pass-5678")
+            .is_ok());
     }
 }

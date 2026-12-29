@@ -20,14 +20,14 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use crate::account::{
-    get_account, get_beta_register, get_login, get_pair, post_beta_register, post_create_device,
-    post_delete_device, post_login, post_logout, post_pair, post_pair_confirm,
+    get_account, get_beta_register, get_login, get_pair, post_beta_register, post_change_password,
+    post_create_device, post_delete_device, post_login, post_logout, post_pair, post_pair_confirm,
     post_reactivate_device, post_revoke_device, AccountState,
 };
 use crate::admin::{
     get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_delete_feedback,
-    post_admin_feedback_status, post_admin_login, post_admin_logout, post_admin_set_user_plan,
-    AdminState,
+    post_admin_feedback_status, post_admin_login, post_admin_logout,
+    post_admin_reset_user_password, post_admin_set_user_plan, AdminState,
 };
 use crate::config::RelayConfig;
 use crate::feedback::{post_feedback, FeedbackState};
@@ -106,6 +106,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route("/account/login", get(get_login).post(post_login))
         .route("/account/logout", post(post_logout))
         .route("/account", get(get_account))
+        .route("/account/password", post(post_change_password))
         .route("/account/pair", get(get_pair).post(post_pair))
         .route("/account/pair/confirm", post(post_pair_confirm))
         .route("/account/devices", post(post_create_device))
@@ -143,6 +144,10 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route(
             "/admin/users/{user_id}/plan",
             post(post_admin_set_user_plan),
+        )
+        .route(
+            "/admin/users/{user_id}/reset-password",
+            post(post_admin_reset_user_password),
         )
         .with_state(admin_state);
 
