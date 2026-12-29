@@ -26,7 +26,7 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> J
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
-        "logo_uri": format!("{base}/icon.png"),
+        "logo_uri": "https://lh3.googleusercontent.com/d/1I-CtIdrnJwL0RK_gvoikas-0RO4yhNCa",
         "scopes_supported": ["mcp:read", "mcp:inbox"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -121,6 +121,9 @@ mod tests {
             .expect("bytes");
         let auth_val: Value = serde_json::from_slice(&auth_body).expect("json");
         let logo_uri = auth_val["logo_uri"].as_str().expect("logo_uri");
-        assert_eq!(logo_uri, "https://mcp.meldkin.com/icon.png");
+        assert_eq!(
+            logo_uri,
+            "https://lh3.googleusercontent.com/d/1I-CtIdrnJwL0RK_gvoikas-0RO4yhNCa"
+        );
     }
 }
