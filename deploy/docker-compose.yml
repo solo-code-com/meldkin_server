@@ -1,5 +1,9 @@
 services:
   meldkin-relay:
+    # Self-host: docker compose up -d --build builds a local image.
+    # Release deploy: export MELDKIN_RELAY_IMAGE=ghcr.io/solo-code-com/meldkin-relay@sha256:<digest>
+    # and run docker compose up -d --no-build.
+    image: ${MELDKIN_RELAY_IMAGE:-deploy-meldkin-relay:local}
     build:
       context: ..
       dockerfile: Dockerfile
