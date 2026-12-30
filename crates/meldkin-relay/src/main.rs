@@ -1,4 +1,4 @@
-//! Entrypoint for `meldkin-relay` cloud server (plus `seed` CLI subcommand).
+//! Entrypoint for `meldkin-relay` cloud server (plus `backup`, `restore`, `seed`, and `create-invite` CLI subcommands).
 
 use std::sync::Arc;
 
@@ -12,6 +12,14 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("backup") {
+        run_backup_cli(&args);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("restore") {
+        run_restore_cli(&args);
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("seed") {
         run_seed_cli(&args[2..]);
         return;
@@ -225,4 +233,50 @@ fn run_create_invite_cli(args: &[String]) {
 
     println!("Created beta invite (copy once, only SHA-256 hash is stored):");
     println!("{raw_code}");
+}
+
+fn load_backup_key_from_env() -> Result<[u8; 32], String> {
+    let raw = std::env::var(meldkin_relay::backup::BACKUP_KEY_ENV).map_err(|_| {
+        format!(
+            "{} environment variable must be set",
+            meldkin_relay::backup::BACKUP_KEY_ENV
+        )
+    })?;
+    meldkin_relay::backup::decode_backup_key(&raw).map_err(|err| err.to_string())
+}
+
+fn run_backup_cli(args: &[String]) {
+    if args.len() != 4 {
+        eprintln!("Usage: meldkin-relay backup <db_path> <out_path>");
+        std::process::exit(2);
+    }
+    let key = load_backup_key_from_env().unwrap_or_else(|err| {
+        eprintln!("backup failed: {err}");
+        std::process::exit(1);
+    });
+    let db_path = std::path::Path::new(&args[2]);
+    let out_path = std::path::Path::new(&args[3]);
+    if let Err(err) = meldkin_relay::backup::encrypt_db_snapshot(db_path, out_path, &key) {
+        eprintln!("backup failed: {err}");
+        std::process::exit(1);
+    }
+    println!("encrypted backup written to {}", out_path.display());
+}
+
+fn run_restore_cli(args: &[String]) {
+    if args.len() != 4 {
+        eprintln!("Usage: meldkin-relay restore <backup_path> <out_db_path>");
+        std::process::exit(2);
+    }
+    let key = load_backup_key_from_env().unwrap_or_else(|err| {
+        eprintln!("restore failed: {err}");
+        std::process::exit(1);
+    });
+    let backup_path = std::path::Path::new(&args[2]);
+    let out_db_path = std::path::Path::new(&args[3]);
+    if let Err(err) = meldkin_relay::backup::decrypt_db_snapshot(backup_path, out_db_path, &key) {
+        eprintln!("restore failed: {err}");
+        std::process::exit(1);
+    }
+    println!("database restored to {}", out_db_path.display());
 }

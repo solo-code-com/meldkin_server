@@ -45,6 +45,7 @@ Only the controls listed below are implemented today.
 - **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
 - **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows and devices revoked more than 30 days ago (S3 partial).
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
+- **Encrypted backups (S9 partial):** `meldkin-relay backup <db> <out>` takes a consistent `VACUUM INTO` SQLite snapshot and seals it with AES-256-GCM (random 12-byte nonce, `MKBK1` header, 0600 permissions on Unix); `meldkin-relay restore <in> <out_db>` authenticates the tag, checks `PRAGMA integrity_check` and refuses to overwrite an existing destination; the key is supplied via `MELDKIN_BACKUP_KEY` (base64 32 bytes).
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET` (overridable with env `MELDKIN_JWT_ED25519_SEED`, a base64 32-byte seed; when unset the key is derived from `MELDKIN_JWT_SECRET` for backward compatibility), `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
 - **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
@@ -68,7 +69,7 @@ Only the controls listed below are implemented today.
 - **No end-to-end payload encryption:** TLS terminates at Cloudflare and at the relay, so JSON-RPC frames are visible in plaintext in relay RAM while routed. A relay-blind payload path (S11) is not implemented.
 - **No third-party audit:** No external security audit has been conducted yet.
 - **In-memory rate limiting:** Rate limiting is in-memory per relay instance plus a persistent login lockout table (S7 partial); optional TOTP/WebAuthn is still planned.
-- **Unencrypted backups:** Database backups are not yet encrypted (planned).
+- **Backup operations:** Encrypted snapshot and restore are implemented (S9 partial); scheduled offsite backups and backup key custody remain operator tasks, and no backup key is stored on the relay host by default.
 - **No HSM/KMS:** Hardware security modules or managed KMS are not used.
 
 ## 6. Security Roadmap (Planned, Not Implemented)
@@ -80,7 +81,7 @@ Only the controls listed below are implemented today.
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
-| S9 | Encrypted backups | Planned |
+| S9 | Encrypted backups | Partially implemented (encrypted snapshot/restore CLI with tests; scheduled offsite backup and key custody pending) |
 | S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain done; external probe and alerting pending) |
 | S11 | Relay-blind payload path | Planned |
 
