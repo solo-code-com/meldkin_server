@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::account::{issue_session_cookie, verify_session_cookie};
+use crate::account::{issue_session_cookie, verify_session_user};
 use crate::oauth::OAuthState;
 use crate::store::sqlite::{now_unix_secs, AuthCodeInput, DeviceRecord};
 
@@ -139,7 +139,7 @@ pub async fn get_authorize(
         &q.code_challenge,
     );
     let (logged_in_email, devices, online_ids, device_roots) =
-        if let Some(uid) = verify_session_cookie(&headers, &state.config.jwt_secret) {
+        if let Some(uid) = verify_session_user(&state.store, &state.config.jwt_secret, &headers) {
             if let Ok(Some(user)) = state.store.get_user_by_id(&uid) {
                 let mut devs = state.store.list_user_devices(&user.id).unwrap_or_default();
                 let online = state.hub.list_online_device_ids(&user.id);
@@ -220,7 +220,7 @@ pub async fn post_authorize(
         );
     }
 
-    let session_user = verify_session_cookie(&headers, &state.config.jwt_secret)
+    let session_user = verify_session_user(&state.store, &state.config.jwt_secret, &headers)
         .and_then(|uid| state.store.get_user_by_id(&uid).ok().flatten());
 
     let (user, newly_signed_in_cookie) = if let Some(u) = session_user {
@@ -235,7 +235,12 @@ pub async fn post_authorize(
 
         match auth_res {
             Ok(Ok(u)) => {
-                let cookie = issue_session_cookie(&state.config, &u.id);
+                let session_gen = state
+                    .store
+                    .user_session_gen(&u.id)
+                    .unwrap_or(None)
+                    .unwrap_or(1);
+                let cookie = issue_session_cookie(&state.config, &u.id, session_gen);
                 (u, Some(cookie))
             }
             Ok(Err(_)) => {

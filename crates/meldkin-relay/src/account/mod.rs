@@ -158,7 +158,12 @@ pub async fn post_beta_register(
 
     match res {
         Ok(Ok(user)) => {
-            let session_cookie = issue_session_cookie(&state.config, &user.id);
+            let session_gen = state
+                .store
+                .user_session_gen(&user.id)
+                .unwrap_or(None)
+                .unwrap_or(1);
+            let session_cookie = issue_session_cookie(&state.config, &user.id, session_gen);
             redirect_with_cookies(&next, &[session_cookie])
         }
         Ok(Err(_)) => {
@@ -207,7 +212,12 @@ pub async fn post_login(
 
     match res {
         Ok(Ok(user)) => {
-            let session_cookie = issue_session_cookie(&state.config, &user.id);
+            let session_gen = state
+                .store
+                .user_session_gen(&user.id)
+                .unwrap_or(None)
+                .unwrap_or(1);
+            let session_cookie = issue_session_cookie(&state.config, &user.id, session_gen);
             redirect_with_cookies(&next, &[session_cookie])
         }
         Ok(Err(_)) => {
@@ -229,7 +239,7 @@ pub async fn post_logout(
     headers: HeaderMap,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) {
+    if let Some(user_id) = verify_session_user(&state.store, &state.config.jwt_secret, &headers) {
         if !verify_csrf_cookie(
             &headers,
             &state.config.jwt_secret,
@@ -345,7 +355,8 @@ pub async fn post_create_device(
     headers: HeaderMap,
     Form(form): Form<CreateDeviceForm>,
 ) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+    let Some(user_id) = verify_session_user(&state.store, &state.config.jwt_secret, &headers)
+    else {
         return redirect_with_cookies("/account/login", &[]);
     };
     if !verify_csrf_cookie(
@@ -406,7 +417,8 @@ pub async fn post_revoke_device(
     AxumPath(device_id): AxumPath<String>,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+    let Some(user_id) = verify_session_user(&state.store, &state.config.jwt_secret, &headers)
+    else {
         return redirect_with_cookies("/account/login", &[]);
     };
     if !verify_csrf_cookie(
@@ -432,7 +444,8 @@ pub async fn post_reactivate_device(
     AxumPath(device_id): AxumPath<String>,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+    let Some(user_id) = verify_session_user(&state.store, &state.config.jwt_secret, &headers)
+    else {
         return redirect_with_cookies("/account/login", &[]);
     };
     if !verify_csrf_cookie(
@@ -460,7 +473,8 @@ pub async fn post_delete_device(
     AxumPath(device_id): AxumPath<String>,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
-    let Some(user_id) = verify_session_cookie(&headers, &state.config.jwt_secret) else {
+    let Some(user_id) = verify_session_user(&state.store, &state.config.jwt_secret, &headers)
+    else {
         return redirect_with_cookies("/account/login", &[]);
     };
     if !verify_csrf_cookie(
@@ -749,12 +763,19 @@ fn check_auth_rate_limits(
     Ok(())
 }
 
-pub(crate) fn issue_session_cookie(config: &RelayConfig, user_id: &str) -> String {
+pub(crate) fn issue_session_cookie(
+    config: &RelayConfig,
+    user_id: &str,
+    session_gen: i64,
+) -> String {
     let exp = now_unix_secs() + SESSION_TTL_SECS;
-    let sig = hmac_sha256_b64(&config.jwt_secret, &format!("sess|{user_id}|{exp}"));
+    let sig = hmac_sha256_b64(
+        &config.jwt_secret,
+        &format!("sess|{user_id}|{exp}|{session_gen}"),
+    );
     let secure = secure_attr(&config.public_base_url);
     format!(
-        "{SESSION_COOKIE_NAME}={user_id}.{exp}.{sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
+        "{SESSION_COOKIE_NAME}={user_id}.{exp}.{session_gen}.{sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
     )
 }
 
@@ -764,24 +785,39 @@ fn clear_session_cookie(config: &RelayConfig) -> String {
 }
 
 fn verify_existing_session_user(state: &AccountState, headers: &HeaderMap) -> Option<String> {
-    let uid = verify_session_cookie(headers, &state.config.jwt_secret)?;
+    let uid = verify_session_user(&state.store, &state.config.jwt_secret, headers)?;
     match state.store.get_user_by_id(&uid) {
         Ok(Some(_)) => Some(uid),
         _ => None,
     }
 }
 
-pub(crate) fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<String> {
+pub(crate) fn verify_session_user(
+    store: &SqliteStore,
+    secret: &str,
+    headers: &HeaderMap,
+) -> Option<String> {
+    let (uid, gen) = verify_session_cookie(headers, secret)?;
+    if store.user_session_gen(&uid).ok().flatten() == Some(gen) {
+        Some(uid)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn verify_session_cookie(headers: &HeaderMap, secret: &str) -> Option<(String, i64)> {
     let raw = extract_cookie(headers, SESSION_COOKIE_NAME)?;
-    let mut parts = raw.splitn(3, '.');
-    let (user_id, exp_str, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    let mut parts = raw.splitn(4, '.');
+    let (user_id, exp_str, gen_str, sig) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let exp = exp_str.parse::<i64>().ok()?;
+    let session_gen = gen_str.parse::<i64>().ok()?;
     if exp <= now_unix_secs() || user_id.is_empty() {
         return None;
     }
-    let expected = hmac_sha256_b64(secret, &format!("sess|{user_id}|{exp}"));
+    let expected = hmac_sha256_b64(secret, &format!("sess|{user_id}|{exp}|{session_gen}"));
     if sig.len() == expected.len() && bool::from(sig.as_bytes().ct_eq(expected.as_bytes())) {
-        Some(user_id.to_owned())
+        Some((user_id.to_owned(), session_gen))
     } else {
         None
     }
@@ -2262,5 +2298,147 @@ mod tests {
         assert!(store
             .authenticate_user("selfpw@meldkin.dev", "new-pass-5678")
             .is_ok());
+
+        // Stale session cookie must be rejected by GET /account after password change.
+        let stale_acct = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_acct.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            stale_acct
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/account/login")
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_invalidates_existing_session_cookie() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("acct-pw-inv.db")).expect("open");
+        let _user = store
+            .create_user("sessinv@meldkin.dev", "old-pass-1234")
+            .expect("user");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "https://mcp.meldkin.com".to_owned(),
+            jwt_secret: "acct-pw-inv-secret".to_owned(),
+            db_path: tmp.path().join("acct-pw-inv.db"),
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let app = build_router(config, store, RoutingHub::new());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let login_page = client
+            .get(format!("{base_url}/account/login"))
+            .send()
+            .await
+            .unwrap();
+        let login_csrf_cookie = extract_cookie_pair(login_page.headers(), CSRF_COOKIE_NAME);
+        let login_csrf = extract_hidden_csrf(&login_page.text().await.unwrap());
+
+        let login_resp = client
+            .post(format!("{base_url}/account/login"))
+            .header("cookie", &login_csrf_cookie)
+            .form(&[
+                ("email", "sessinv@meldkin.dev"),
+                ("password", "old-pass-1234"),
+                ("csrf_token", login_csrf.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::FOUND);
+        let sess_cookie = extract_cookie_pair(login_resp.headers(), SESSION_COOKIE_NAME);
+
+        // Failed password change must keep the existing session cookie valid.
+        let acct1 = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acct1.status(), reqwest::StatusCode::OK);
+        let csrf_cookie1 = extract_cookie_pair(acct1.headers(), CSRF_COOKIE_NAME);
+        let csrf1 = extract_hidden_csrf(&acct1.text().await.unwrap());
+
+        let bad_pw = client
+            .post(format!("{base_url}/account/password"))
+            .header("cookie", format!("{sess_cookie}; {csrf_cookie1}"))
+            .form(&[
+                ("csrf_token", csrf1.as_str()),
+                ("current_password", "wrong-pass"),
+                ("new_password", "new-pass-5678"),
+                ("confirm_password", "new-pass-5678"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_pw.status(), reqwest::StatusCode::OK);
+
+        // Session cookie is still accepted by GET /account after failed change.
+        let acct2 = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acct2.status(), reqwest::StatusCode::OK);
+        let csrf_cookie2 = extract_cookie_pair(acct2.headers(), CSRF_COOKIE_NAME);
+        let csrf2 = extract_hidden_csrf(&acct2.text().await.unwrap());
+
+        // Successful password change invalidates the old session cookie.
+        let ok_pw = client
+            .post(format!("{base_url}/account/password"))
+            .header("cookie", format!("{sess_cookie}; {csrf_cookie2}"))
+            .form(&[
+                ("csrf_token", csrf2.as_str()),
+                ("current_password", "old-pass-1234"),
+                ("new_password", "new-pass-5678"),
+                ("confirm_password", "new-pass-5678"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(ok_pw
+            .text()
+            .await
+            .unwrap()
+            .contains("Password updated successfully."));
+
+        let after_pw = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_pw.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            after_pw
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/account/login")
+        );
     }
 }

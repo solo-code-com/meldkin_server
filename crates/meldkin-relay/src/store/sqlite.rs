@@ -376,6 +376,22 @@ impl SqliteStore {
             "allowed_device_gens_json",
             "ALTER TABLE oauth_refresh_tokens ADD COLUMN allowed_device_gens_json TEXT NOT NULL DEFAULT '[]'",
         )?;
+        ensure_table_column(
+            &conn,
+            "users",
+            "session_gen",
+            "ALTER TABLE users ADD COLUMN session_gen INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_table_column(
+            &conn,
+            "oauth_refresh_tokens",
+            "family_id",
+            "ALTER TABLE oauth_refresh_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        conn.execute(
+            "UPDATE oauth_refresh_tokens SET family_id = token_hash WHERE family_id = ''",
+            [],
+        )?;
         Ok(())
     }
 
@@ -629,6 +645,18 @@ impl SqliteStore {
         })
     }
 
+    /// Returns the current session generation for `user_id`, or `None` if the user does not exist.
+    pub fn user_session_gen(&self, user_id: &str) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT session_gen FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Resets a user's password (Argon2id) and returns their email if the user exists.
     pub fn set_user_password(
         &self,
@@ -638,7 +666,7 @@ impl SqliteStore {
         let password_hash = hash_password(new_password)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let affected = conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            "UPDATE users SET password_hash = ?1, session_gen = session_gen + 1 WHERE id = ?2",
             params![password_hash, user_id],
         )?;
         if affected == 0 {
@@ -677,7 +705,7 @@ impl SqliteStore {
         let next_hash = hash_password(new_password)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            "UPDATE users SET password_hash = ?1, session_gen = session_gen + 1 WHERE id = ?2",
             params![next_hash, user_id],
         )?;
         Ok(())
@@ -1484,6 +1512,7 @@ impl SqliteStore {
         ttl_secs: i64,
     ) -> Result<(), StoreError> {
         let token_hash = sha256_hex(raw_token);
+        let family_id = Uuid::new_v4().to_string();
         let allowed_roots_json = serde_json::to_string(&record.allowed_roots)?;
         let allowed_devices_json = serde_json::to_string(&record.allowed_devices)?;
         let allowed_device_gens_json = serde_json::to_string(&record.allowed_device_gens)?;
@@ -1491,10 +1520,11 @@ impl SqliteStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+             (token_hash, family_id, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
             params![
                 token_hash,
+                family_id,
                 record.client_id,
                 record.user_id,
                 record.device_id,
@@ -1522,6 +1552,37 @@ impl SqliteStore {
 
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
+
+        let existing: Option<(String, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT family_id, revoked_at, expires_at
+                 FROM oauth_refresh_tokens
+                 WHERE token_hash = ?1 AND client_id = ?2",
+                params![old_hash, expected_client_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((family_id, revoked_at, expires_at)) = existing else {
+            return Err(StoreError::InvalidCredential);
+        };
+        let family = if family_id.is_empty() {
+            old_hash.clone()
+        } else {
+            family_id
+        };
+        if revoked_at.is_some() {
+            tx.execute(
+                "UPDATE oauth_refresh_tokens
+                 SET revoked_at = ?1
+                 WHERE family_id = ?2 AND revoked_at IS NULL",
+                params![now, family],
+            )?;
+            tx.commit()?;
+            return Err(StoreError::InvalidCredential);
+        }
+        if expires_at <= now {
+            return Err(StoreError::InvalidCredential);
+        }
 
         let updated = tx.execute(
             "UPDATE oauth_refresh_tokens
@@ -1555,10 +1616,11 @@ impl SqliteStore {
 
         tx.execute(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+             (token_hash, family_id, client_id, user_id, device_id, allowed_devices_json, allowed_device_gens_json, scope, allowed_roots_json, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
             params![
                 new_hash,
+                family,
                 row.0,
                 row.1,
                 row.2,
@@ -1818,13 +1880,32 @@ mod tests {
             .expect("rotate 1");
         assert_eq!(rotated.user_id, user.id);
 
-        // Reusing rt-1 must fail.
+        // Reusing rt-1 must fail and revoke the whole token family.
         assert!(store
             .rotate_refresh_token("rt-1", "rt-3", "cli-b", 3600)
             .is_err());
-        // Using rt-2 succeeds.
+        // rt-2 belongs to the revoked family so it must fail too.
         assert!(store
             .rotate_refresh_token("rt-2", "rt-4", "cli-b", 3600)
+            .is_err());
+        // A fresh refresh token (new family) can still rotate.
+        store
+            .create_refresh_token(
+                "rt-5",
+                &RefreshTokenRecord {
+                    client_id: "cli-b".to_owned(),
+                    user_id: user.id.clone(),
+                    device_id: "dev-b".to_owned(),
+                    allowed_devices: vec![],
+                    allowed_device_gens: vec![],
+                    scope: "mcp:read".to_owned(),
+                    allowed_roots: vec![],
+                },
+                3600,
+            )
+            .expect("create fresh rt");
+        assert!(store
+            .rotate_refresh_token("rt-5", "rt-6", "cli-b", 3600)
             .is_ok());
     }
 
@@ -2125,5 +2206,68 @@ mod tests {
 
         assert_eq!(unused_count, 0);
         assert_eq!(referenced_count, 1);
+    }
+
+    #[test]
+    fn password_change_bumps_session_generation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("sess_gen.db")).expect("open");
+        let user = store
+            .create_user("gen@meldkin.dev", "initial-pass-123")
+            .expect("create user");
+        assert_eq!(store.user_session_gen(&user.id).expect("gen 1"), Some(1));
+
+        store
+            .change_user_password(&user.id, "initial-pass-123", "second-pass-123")
+            .expect("change password");
+        assert_eq!(store.user_session_gen(&user.id).expect("gen 2"), Some(2));
+
+        let email = store
+            .set_user_password(&user.id, "third-pass-123")
+            .expect("set password");
+        assert_eq!(email.as_deref(), Some("gen@meldkin.dev"));
+        assert_eq!(store.user_session_gen(&user.id).expect("gen 3"), Some(3));
+    }
+
+    #[test]
+    fn refresh_token_reuse_revokes_family() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("rt_family.db")).expect("open");
+        let user = store
+            .create_user("rt@meldkin.dev", "strongpass123")
+            .expect("user");
+        store
+            .register_device("dev-rt", &user.id, "Desktop", "tok-rt")
+            .expect("device");
+        store
+            .insert_oauth_client(&OAuthClientRecord {
+                client_id: "cli-rt".to_owned(),
+                client_name: "RT Client".to_owned(),
+                redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            })
+            .expect("client");
+
+        let record = RefreshTokenRecord {
+            client_id: "cli-rt".to_owned(),
+            user_id: user.id.clone(),
+            device_id: "dev-rt".to_owned(),
+            allowed_devices: vec!["dev-rt".to_owned()],
+            allowed_device_gens: vec![("dev-rt".to_owned(), 1)],
+            scope: "mcp:read".to_owned(),
+            allowed_roots: vec![],
+        };
+        store
+            .create_refresh_token("raw-tok-1", &record, 3600)
+            .expect("create rt");
+
+        store
+            .rotate_refresh_token("raw-tok-1", "raw-tok-2", "cli-rt", 3600)
+            .expect("first rotation");
+
+        let replay = store.rotate_refresh_token("raw-tok-1", "raw-tok-3", "cli-rt", 3600);
+        assert!(matches!(replay, Err(StoreError::InvalidCredential)));
+
+        let after_revoke = store.rotate_refresh_token("raw-tok-2", "raw-tok-4", "cli-rt", 3600);
+        assert!(matches!(after_revoke, Err(StoreError::InvalidCredential)));
     }
 }
