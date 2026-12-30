@@ -206,10 +206,10 @@ async fn host_guard(State(state): State<DashboardState>, req: Request, next: Nex
 }
 
 fn is_allowed_origin(origin: &str, port: u16) -> bool {
-    let trimmed = origin.trim();
-    trimmed == format!("http://127.0.0.1:{port}")
-        || trimmed == format!("http://localhost:{port}")
-        || trimmed == format!("http://[::1]:{port}")
+    let lower = origin.trim().to_ascii_lowercase();
+    lower == format!("http://127.0.0.1:{port}")
+        || lower == format!("http://localhost:{port}")
+        || lower == format!("http://[::1]:{port}")
 }
 
 fn forbidden_origin_response() -> Response {
@@ -236,13 +236,14 @@ async fn origin_guard(State(state): State<DashboardState>, req: Request, next: N
         if !origin_ok {
             return forbidden_origin_response();
         }
-    } else if req
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
-    {
-        return forbidden_origin_response();
+    } else if let Some(sfs) = req.headers().get("sec-fetch-site") {
+        let sfs_ok = sfs.to_str().ok().is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none")
+        });
+        if !sfs_ok {
+            return forbidden_origin_response();
+        }
     }
 
     next.run(req).await
@@ -3614,7 +3615,7 @@ mod tests {
         let evil_json: Value = serde_json::from_slice(&evil_body).expect("json");
         assert_eq!(evil_json["error"], "forbidden origin");
 
-        // 2. POST /api/config with valid token and allowed Origin -> 200.
+        // 2a. POST /api/config with valid token and allowed Origin -> 200.
         let ok_origin_req = Request::builder()
             .method(Method::POST)
             .uri("/api/config")
@@ -3626,6 +3627,19 @@ mod tests {
             .expect("req");
         let ok_origin_resp = app.clone().oneshot(ok_origin_req).await.expect("resp");
         assert_eq!(ok_origin_resp.status(), StatusCode::OK);
+
+        // 2b. POST /api/config with valid token and uppercase Origin -> 200.
+        let upper_origin_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(ORIGIN, format!("http://LOCALHOST:{}", state.port))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let upper_origin_resp = app.clone().oneshot(upper_origin_req).await.expect("resp");
+        assert_eq!(upper_origin_resp.status(), StatusCode::OK);
 
         // 3a. POST /api/config with valid token, no Origin, Sec-Fetch-Site: cross-site -> 403.
         let cross_site_req = Request::builder()
@@ -3645,7 +3659,25 @@ mod tests {
         let cross_json: Value = serde_json::from_slice(&cross_body).expect("json");
         assert_eq!(cross_json["error"], "forbidden origin");
 
-        // 3b. POST /api/config with valid token, no Origin, Sec-Fetch-Site: same-origin -> 200.
+        // 3b. POST /api/config with valid token, no Origin, Sec-Fetch-Site: same-site -> 403.
+        let same_site_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header("sec-fetch-site", "same-site")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let same_site_resp = app.clone().oneshot(same_site_req).await.expect("resp");
+        assert_eq!(same_site_resp.status(), StatusCode::FORBIDDEN);
+        let same_site_body = to_bytes(same_site_resp.into_body(), 16 * 1024)
+            .await
+            .expect("body");
+        let same_site_json: Value = serde_json::from_slice(&same_site_body).expect("json");
+        assert_eq!(same_site_json["error"], "forbidden origin");
+
+        // 3c. POST /api/config with valid token, no Origin, Sec-Fetch-Site: same-origin -> 200.
         let same_origin_req = Request::builder()
             .method(Method::POST)
             .uri("/api/config")
@@ -3655,7 +3687,19 @@ mod tests {
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
             .expect("req");
-        let same_origin_resp = app.oneshot(same_origin_req).await.expect("resp");
+        let same_origin_resp = app.clone().oneshot(same_origin_req).await.expect("resp");
         assert_eq!(same_origin_resp.status(), StatusCode::OK);
+
+        // 3d. POST /api/config with valid token, no Origin and no Sec-Fetch-Site -> 200.
+        let no_headers_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let no_headers_resp = app.oneshot(no_headers_req).await.expect("resp");
+        assert_eq!(no_headers_resp.status(), StatusCode::OK);
     }
 }
