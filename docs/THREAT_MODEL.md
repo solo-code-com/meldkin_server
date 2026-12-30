@@ -62,6 +62,7 @@ Only the controls listed below are implemented today.
 - **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
 - **Build & release provenance:** Services pin actions by commit SHA with `--locked` builds and `cargo-deny` (S5); GHCR public image built from tagged commits with provenance and SBOM attestations; CycloneDX SBOM attached to each release.
 - **Runtime build verification:** `GET /version` returns the running version and build commit.
+- **Deployment probe (S10 partial):** `scripts/probe_meldkin.py` runs read-only checks against the public relay (`/healthz`, `/version`, `/.well-known/jwks.json`, security response headers, and that `/admin/audit` redirects to `/admin/login`) and exits non-zero on any failure, with an optional `--webhook` notification, so it can be scheduled with cron or an uptime monitor.
 - **Update manifest signing:** The client updater verifies an Ed25519 signature (pinned public key) over `SHA256SUMS.txt` before applying an update; the release workflow signs the manifest with the `UPDATE_SIGNING_KEY` secret (S4 partial; Authenticode installer signing pending).
 
 ## 5. Accepted Limits and Non-Goals
@@ -82,7 +83,7 @@ Only the controls listed below are implemented today.
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff and optional admin TOTP done; WebAuthn pending) |
 | S9 | Encrypted backups | Partially implemented (encrypted snapshot/restore CLI with tests; scheduled offsite backup and key custody pending) |
-| S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain done; external probe and alerting pending) |
+| S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain, admin audit page and probe script; scheduled alerting pending) |
 | S11 | Relay-blind payload path | Planned |
 
 ## 7. Verification
