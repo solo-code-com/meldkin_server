@@ -11,7 +11,7 @@ pub mod store;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -38,10 +38,14 @@ use crate::hub::ws::ws_client_handler;
 use crate::hub::HubAppState;
 use crate::oauth::authorize::{get_authorize, post_authorize};
 use crate::oauth::dcr::register_client;
-use crate::oauth::metadata::{authorization_server_metadata, protected_resource_metadata};
+use crate::oauth::metadata::{
+    authorization_server_metadata, jwks_handler, protected_resource_metadata,
+};
 use crate::oauth::token::post_token;
 use crate::oauth::OAuthState;
 use crate::store::sqlite::SqliteStore;
+
+const MAX_REQUEST_BODY_BYTES: usize = 512 * 1024;
 
 /// Builds the complete `meldkin-relay` Axum router (OAuth 2.1, DCR, WS hub, and `/mcp`).
 pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHub) -> Router {
@@ -89,6 +93,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
             "/.well-known/oauth-authorization-server",
             get(authorization_server_metadata),
         )
+        .route("/.well-known/jwks.json", get(jwks_handler))
         .route("/oauth/register", post(register_client))
         .route("/oauth/authorize", get(get_authorize).post(post_authorize))
         .route("/oauth/token", post(post_token))
@@ -163,6 +168,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .merge(account_router)
         .merge(feedback_router)
         .merge(admin_router)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(http_access_log))
 }
 
@@ -250,5 +256,45 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert!(json["commit"].is_string());
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_oversized_request_body() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("relay-body-limit-test.db");
+        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1:0".to_owned(),
+            jwt_secret: "test-secret-key".to_owned(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let app = build_router(config, store, RoutingHub::new());
+        let oversized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping",
+            "params": { "pad": "a".repeat(600 * 1024) },
+        })
+        .to_string();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

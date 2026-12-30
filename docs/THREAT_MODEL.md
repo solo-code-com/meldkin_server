@@ -45,6 +45,8 @@ Only the controls listed below are implemented today.
 - **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
 - **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows.
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
+- **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET`, `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
+- **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
 
 ### Desktop
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
@@ -68,10 +70,10 @@ Only the controls listed below are implemented today.
 
 | ID | Planned Control | Status |
 |----|-----------------|--------|
-| S1 | Asymmetric JWT / JWKS | Planned |
+| S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify) |
 | S3 | OS keychain device token storage | Planned |
 | S4 | Signed update manifest | Planned |
-| S6 | Build and edge hardening | Planned |
+| S6 | Build and edge hardening | Partially implemented (body/WebSocket caps done; HSTS, strict CSP, edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Planned |
 | S9 | Encrypted backups | Planned |
 | S10 | Monitoring probes | Planned |

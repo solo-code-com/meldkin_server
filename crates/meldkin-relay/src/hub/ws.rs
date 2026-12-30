@@ -18,6 +18,8 @@ use crate::hub::HubAppState;
 
 const HEARTBEAT_INTERVAL_SECS: u64 = 20;
 const HEARTBEAT_TIMEOUT_MS: i64 = 50_000;
+const MAX_WS_FRAME_BYTES: usize = 512 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// `GET /ws/client`: authenticates `Authorization: Bearer {device_token}` + `X-Device-Id`
 /// against SQLite SHA-256 `token_hash` and upgrades to WebSocket.
@@ -69,17 +71,19 @@ pub async fn ws_client_handler(
             .into_response();
     };
 
-    ws.on_upgrade(move |socket| {
-        handle_ws_socket(
-            socket,
-            state,
-            device.user_id,
-            device.id,
-            conn_id,
-            conn,
-            out_rx,
-        )
-    })
+    ws.max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            handle_ws_socket(
+                socket,
+                state,
+                device.user_id,
+                device.id,
+                conn_id,
+                conn,
+                out_rx,
+            )
+        })
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {

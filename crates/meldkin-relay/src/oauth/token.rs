@@ -5,8 +5,11 @@ use axum::http::StatusCode;
 use axum::{Form, Json};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{
+    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+};
 use rand::RngCore;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -116,7 +119,48 @@ pub fn sign_access_token_with_devices(
     )
 }
 
-/// Signs an HS256 JWT access token with an explicit allowlist (`devs`) and per-device `oauth_gen`.
+fn ed25519_seed(secret: &str) -> [u8; 32] {
+    let digest = Sha256::digest(format!("meldkin-ed25519-access-v1|{secret}").as_bytes());
+    let mut seed = [0_u8; 32];
+    seed.copy_from_slice(&digest);
+    seed
+}
+
+fn ed25519_public_and_kid(secret: &str) -> Result<([u8; 32], String), jsonwebtoken::errors::Error> {
+    let seed = ed25519_seed(secret);
+    let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| {
+        jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)
+    })?;
+    let public_key: [u8; 32] = keypair.public_key().as_ref().try_into().map_err(|_| {
+        jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)
+    })?;
+    let kid_digest = Sha256::digest(public_key);
+    let kid = URL_SAFE_NO_PAD
+        .encode(kid_digest)
+        .chars()
+        .take(16)
+        .collect();
+    Ok((public_key, kid))
+}
+
+/// Returns the JWKS document containing the Ed25519 public key derived from `secret`.
+pub fn jwks_json(secret: &str) -> Value {
+    let Ok((public_key, kid)) = ed25519_public_and_kid(secret) else {
+        return json!({ "keys": [] });
+    };
+    json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "alg": "EdDSA",
+            "use": "sig",
+            "kid": kid,
+            "x": URL_SAFE_NO_PAD.encode(public_key),
+        }]
+    })
+}
+
+/// Signs an EdDSA (Ed25519) JWT access token with an explicit allowlist (`devs`) and per-device `oauth_gen`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_access_token_with_device_gens(
     secret: &str,
@@ -128,6 +172,10 @@ pub fn sign_access_token_with_device_gens(
     scope: &str,
     roots: Vec<String>,
 ) -> Result<String, jsonwebtoken::errors::Error> {
+    const PKCS8_PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
     let base = base_url.trim_end_matches('/');
     let exp = (now_unix_secs() + ACCESS_TOKEN_TTL_SECS) as usize;
     let claims = AccessTokenClaims {
@@ -141,30 +189,49 @@ pub fn sign_access_token_with_device_gens(
         aud: format!("{base}/mcp"),
         exp,
     };
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
+    let seed = ed25519_seed(secret);
+    let (_, kid) = ed25519_public_and_kid(secret)?;
+    let mut hdr = Header::new(Algorithm::EdDSA);
+    hdr.kid = Some(kid);
+
+    let mut der = Vec::with_capacity(PKCS8_PREFIX.len() + seed.len());
+    der.extend_from_slice(&PKCS8_PREFIX);
+    der.extend_from_slice(&seed);
+    encode(&hdr, &claims, &EncodingKey::from_ed_der(&der))
 }
 
-/// Verifies an HS256 JWT access token against `iss` and `aud = "{base_url}/mcp"`.
+/// Verifies an EdDSA (or legacy HS256) JWT access token against `iss` and `aud = "{base_url}/mcp"`.
 pub fn verify_access_token(
     secret: &str,
     base_url: &str,
     token: &str,
 ) -> Result<AccessTokenClaims, jsonwebtoken::errors::Error> {
     let base = base_url.trim_end_matches('/');
-    let mut validation = Validation::new(Algorithm::HS256);
+    let header = decode_header(token)?;
+
+    if header.alg == Algorithm::HS256 {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&[base]);
+        validation.set_audience(&[format!("{base}/mcp")]);
+        validation.leeway = 5;
+
+        let data = decode::<AccessTokenClaims>(
+            token,
+            &DecodingKey::from_secret(secret.as_bytes()),
+            &validation,
+        )?;
+        return Ok(data.claims);
+    }
+
+    let (public_key, _) = ed25519_public_and_kid(secret)?;
+
+    let mut validation = Validation::new(Algorithm::EdDSA);
     validation.set_issuer(&[base]);
     validation.set_audience(&[format!("{base}/mcp")]);
     validation.leeway = 5;
 
-    let data = decode::<AccessTokenClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )?;
+    let data =
+        decode::<AccessTokenClaims>(token, &DecodingKey::from_ed_der(&public_key), &validation)?;
     Ok(data.claims)
 }
 
@@ -460,5 +527,66 @@ mod tests {
         assert_eq!(claims.dev, "dev-1");
         assert_eq!(claims.roots, vec!["repo-a"]);
         assert_eq!(claims.aud, "https://mcp.meldkin.com/mcp");
+    }
+
+    #[test]
+    fn eddsa_token_header_jwks_tamper_and_hs256_compat() {
+        let secret = "test-jwt-secret-1";
+        let base_url = "https://mcp.meldkin.com";
+
+        let jwt = sign_access_token(
+            secret,
+            base_url,
+            "user-1",
+            "dev-1",
+            "mcp:read",
+            vec!["repo-a".to_owned()],
+        )
+        .expect("sign");
+
+        let hdr = decode_header(&jwt).expect("header");
+        assert_eq!(hdr.alg, Algorithm::EdDSA);
+        let kid = hdr.kid.expect("kid present");
+
+        let claims = verify_access_token(secret, base_url, &jwt).expect("verify eddsa");
+        assert_eq!(claims.sub, "user-1");
+
+        let jwks = jwks_json(secret);
+        let key = &jwks["keys"][0];
+        assert_eq!(key["kty"], "OKP");
+        assert_eq!(key["crv"], "Ed25519");
+        assert_eq!(key["alg"], "EdDSA");
+        assert_eq!(key["use"], "sig");
+        assert_eq!(key["kid"], kid);
+        assert!(key["x"].as_str().is_some_and(|x| !x.is_empty()));
+
+        // Tamper one character in the signature segment.
+        let mut chars: Vec<char> = jwt.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'a' { 'b' } else { 'a' };
+        let tampered: String = chars.into_iter().collect();
+        assert!(verify_access_token(secret, base_url, &tampered).is_err());
+
+        // Legacy HS256 token still verifies for backward compatibility.
+        let legacy_claims = AccessTokenClaims {
+            iss: base_url.to_owned(),
+            sub: "user-legacy".to_owned(),
+            dev: "dev-legacy".to_owned(),
+            devs: vec![],
+            dev_gens: vec![],
+            scope: "mcp:read".to_owned(),
+            roots: vec![],
+            aud: format!("{base_url}/mcp"),
+            exp: (now_unix_secs() + ACCESS_TOKEN_TTL_SECS) as usize,
+        };
+        let legacy_jwt = encode(
+            &Header::new(Algorithm::HS256),
+            &legacy_claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("sign legacy");
+        let verified_legacy =
+            verify_access_token(secret, base_url, &legacy_jwt).expect("verify hs256");
+        assert_eq!(verified_legacy.sub, "user-legacy");
     }
 }

@@ -4,6 +4,7 @@ use axum::extract::State;
 use axum::Json;
 use serde_json::{json, Value};
 
+use crate::oauth::token::jwks_json;
 use crate::oauth::OAuthState;
 
 /// `GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/mcp`.
@@ -26,6 +27,7 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> J
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
+        "jwks_uri": format!("{base}/.well-known/jwks.json"),
         "logo_uri": "https://lh3.googleusercontent.com/d/1I-CtIdrnJwL0RK_gvoikas-0RO4yhNCa",
         "scopes_supported": ["mcp:read", "mcp:inbox"],
         "response_types_supported": ["code"],
@@ -33,6 +35,11 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> J
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
     }))
+}
+
+/// `GET /.well-known/jwks.json`.
+pub async fn jwks_handler(State(state): State<OAuthState>) -> Json<Value> {
+    Json(jwks_json(&state.config.jwt_secret))
 }
 
 #[cfg(test)]
@@ -84,6 +91,7 @@ mod tests {
                 "/.well-known/oauth-authorization-server",
                 get(authorization_server_metadata),
             )
+            .route("/.well-known/jwks.json", get(jwks_handler))
             .with_state(state);
 
         for path in [
@@ -108,6 +116,7 @@ mod tests {
         }
 
         let auth_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/oauth-authorization-server")
@@ -121,10 +130,32 @@ mod tests {
             .await
             .expect("bytes");
         let auth_val: Value = serde_json::from_slice(&auth_body).expect("json");
+        assert_eq!(
+            auth_val["jwks_uri"],
+            "https://mcp.meldkin.com/.well-known/jwks.json"
+        );
         let logo_uri = auth_val["logo_uri"].as_str().expect("logo_uri");
         assert_eq!(
             logo_uri,
             "https://lh3.googleusercontent.com/d/1I-CtIdrnJwL0RK_gvoikas-0RO4yhNCa"
         );
+
+        let jwks_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/jwks.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(jwks_resp.status(), StatusCode::OK);
+        let jwks_body = to_bytes(jwks_resp.into_body(), 64 * 1024)
+            .await
+            .expect("bytes");
+        let jwks_val: Value = serde_json::from_slice(&jwks_body).expect("json");
+        assert_eq!(jwks_val["keys"][0]["kty"], "OKP");
+        assert_eq!(jwks_val["keys"][0]["crv"], "Ed25519");
+        assert_eq!(jwks_val["keys"][0]["alg"], "EdDSA");
     }
 }
