@@ -45,10 +45,11 @@ Only the controls listed below are implemented today.
 - **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
 - **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows and devices revoked more than 30 days ago (S3 partial).
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
-- **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET`, `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
+- **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET` (overridable with env `MELDKIN_JWT_ED25519_SEED`, a base64 32-byte seed; when unset the key is derived from `MELDKIN_JWT_SECRET` for backward compatibility), `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
 - **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
 - **Security response headers:** HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy and X-Frame-Options added on every relay response (S6 partial).
+- **Audit hash chain (S10 partial):** `audit_log` table stores security events chained by `prev_hash` and `entry_hash` (SHA-256 over `prev_hash`, `created_at`, `actor`, `action`, `target`); `verify_audit_chain` detects tampering; events cover account login, password change, device revoke/reactivate/delete, and admin login, `login_failed`, `user_plan`, `reset_password`, `feedback_delete`; no emails, IPs or tokens are stored.
 
 ### Desktop
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
@@ -74,13 +75,13 @@ Only the controls listed below are implemented today.
 
 | ID | Planned Control | Status |
 |----|-----------------|--------|
-| S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify) |
+| S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify, optional MELDKIN_JWT_ED25519_SEED override) |
 | S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps and security headers done; HSTS, strict CSP, edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
 | S9 | Encrypted backups | Planned |
-| S10 | Monitoring probes | Planned |
+| S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain done; external probe and alerting pending) |
 | S11 | Relay-blind payload path | Planned |
 
 ## 7. Verification

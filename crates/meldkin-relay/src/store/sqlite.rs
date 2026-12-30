@@ -352,6 +352,16 @@ impl SqliteStore {
                 locked_until INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -1800,6 +1810,72 @@ impl SqliteStore {
         conn.execute("DELETE FROM login_attempts WHERE key = ?1", params![key])?;
         Ok(())
     }
+
+    /// Appends a tamper-evident audit event to `audit_log`, chained to the previous entry hash.
+    pub fn append_audit_event(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let prev_hash: String = tx
+            .query_row(
+                "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "genesis".to_owned());
+        let now = now_unix_secs();
+        let entry_hash = sha256_hex(&format!("{prev_hash}|{now}|{actor}|{action}|{target}"));
+        tx.execute(
+            "INSERT INTO audit_log (created_at, actor, action, target, prev_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now, actor, action, target, prev_hash, entry_hash],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Verifies the integrity of the `audit_log` hash chain and returns `(row_count, valid)`.
+    pub fn verify_audit_chain(&self) -> Result<(u64, bool), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, actor, action, target, prev_hash, entry_hash
+             FROM audit_log
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut count = 0_u64;
+        let mut valid = true;
+        let mut expected_prev = "genesis".to_owned();
+        for row in rows {
+            let (_id, created_at, actor, action, target, prev_hash, entry_hash) = row?;
+            count += 1;
+            let recomputed = sha256_hex(&format!(
+                "{prev_hash}|{created_at}|{actor}|{action}|{target}"
+            ));
+            if prev_hash != expected_prev || recomputed != entry_hash {
+                valid = false;
+            }
+            expected_prev = entry_hash;
+        }
+        Ok((count, valid))
+    }
 }
 
 /// Computes lowercase hex SHA-256 digest.
@@ -2542,5 +2618,42 @@ mod tests {
         // Cutoff at now=100_000 is 100_000 - 86_400 = 13_600, so only login:old is pruned.
         assert_eq!(store.prune_expired(100_000).expect("prune"), 1);
         assert_eq!(store.prune_expired(100_000).expect("prune again"), 0);
+    }
+
+    #[test]
+    fn audit_chain_append_and_verify() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("audit.db")).expect("open");
+
+        store
+            .append_audit_event("user-1", "account.login", "")
+            .expect("append 1");
+        store
+            .append_audit_event("user-1", "device.revoke", "dev-1")
+            .expect("append 2");
+        store
+            .append_audit_event("admin", "admin.user_plan", "user-1")
+            .expect("append 3");
+
+        assert_eq!(store.verify_audit_chain().expect("verify valid"), (3, true));
+
+        {
+            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 2", [])
+                .expect("tamper row 2");
+        }
+
+        assert_eq!(
+            store.verify_audit_chain().expect("verify tampered"),
+            (3, false)
+        );
+    }
+
+    #[test]
+    fn audit_chain_ignores_nothing_on_empty_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("audit_empty.db")).expect("open");
+
+        assert_eq!(store.verify_audit_chain().expect("verify empty"), (0, true));
     }
 }

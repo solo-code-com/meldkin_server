@@ -159,6 +159,9 @@ pub async fn post_admin_login(
     let expected_hash = Sha256::digest(expected_token.as_bytes());
     if !bool::from(submitted_hash.ct_eq(&expected_hash)) {
         let _ = state.store.record_login_failure(&key, now);
+        let _ = state
+            .store
+            .append_audit_event("admin", "admin.login_failed", "admin");
         let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
         return html_response(
             StatusCode::UNAUTHORIZED,
@@ -168,6 +171,9 @@ pub async fn post_admin_login(
     }
 
     let _ = state.store.clear_login_failures(&key);
+    let _ = state
+        .store
+        .append_audit_event("admin", "admin.login", "admin");
     let session_cookie = issue_admin_session_cookie(&state.config);
     redirect_with_cookie("/admin", session_cookie)
 }
@@ -323,6 +329,9 @@ pub async fn post_admin_delete_feedback(
         )
         .await;
     }
+    let _ = state
+        .store
+        .append_audit_event("admin", "admin.feedback_delete", &id);
     redirect_no_store("/admin")
 }
 
@@ -357,7 +366,12 @@ pub async fn post_admin_set_user_plan(
         .update_user_plan_and_enforce(&user_id, enforce_cap, || {
             state.store.set_user_plan(&user_id, next_plan)
         }) {
-        Ok(true) => redirect_no_store("/admin"),
+        Ok(true) => {
+            let _ = state
+                .store
+                .append_audit_event("admin", "admin.user_plan", &user_id);
+            redirect_no_store("/admin")
+        }
         Ok(false) => {
             render_admin_page(
                 &state,
@@ -406,6 +420,9 @@ pub async fn post_admin_reset_user_password(
 
     match res {
         Ok(Ok(Some(email))) => {
+            let _ = state
+                .store
+                .append_audit_event("admin", "admin.reset_password", &user_id);
             render_admin_page_with_reset(
                 &state,
                 StatusCode::OK,

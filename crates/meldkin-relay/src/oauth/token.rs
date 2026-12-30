@@ -119,11 +119,39 @@ pub fn sign_access_token_with_devices(
     )
 }
 
-fn ed25519_seed(secret: &str) -> [u8; 32] {
+fn decode_seed_override(raw: &str) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut seed = [0_u8; 32];
+    seed.copy_from_slice(&decoded);
+    Some(seed)
+}
+
+fn ed25519_seed_with_override(secret: &str, seed_override: Option<&str>) -> [u8; 32] {
+    if let Some(override_raw) = seed_override {
+        if let Some(seed) = decode_seed_override(override_raw) {
+            return seed;
+        }
+    }
+    // Existing derivation when no valid override is provided.
     let digest = Sha256::digest(format!("meldkin-ed25519-access-v1|{secret}").as_bytes());
     let mut seed = [0_u8; 32];
     seed.copy_from_slice(&digest);
     seed
+}
+
+fn ed25519_seed(secret: &str) -> [u8; 32] {
+    let value = std::env::var("MELDKIN_JWT_ED25519_SEED").ok();
+    ed25519_seed_with_override(secret, value.as_deref())
 }
 
 fn ed25519_public_and_kid(secret: &str) -> Result<([u8; 32], String), jsonwebtoken::errors::Error> {
@@ -588,5 +616,26 @@ mod tests {
         let verified_legacy =
             verify_access_token(secret, base_url, &legacy_jwt).expect("verify hs256");
         assert_eq!(verified_legacy.sub, "user-legacy");
+    }
+
+    #[test]
+    fn ed25519_seed_override_uses_base64_seed() {
+        let seed = ed25519_seed_with_override(
+            "test-secret",
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        );
+        assert_eq!(seed, [0_u8; 32]);
+
+        let derived = ed25519_seed_with_override("test-secret", None);
+        assert_ne!(seed, derived);
+
+        assert_eq!(
+            ed25519_seed_with_override("test-secret", Some("not-base64!!")),
+            derived
+        );
+        assert_eq!(
+            ed25519_seed_with_override("test-secret", Some("AAAA")),
+            derived
+        );
     }
 }

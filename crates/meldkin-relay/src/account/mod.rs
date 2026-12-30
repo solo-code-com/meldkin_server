@@ -224,6 +224,9 @@ pub async fn post_login(
     match res {
         Ok(Ok(user)) => {
             let _ = state.store.clear_login_failures(&key);
+            let _ = state
+                .store
+                .append_audit_event(&user.id, "account.login", "");
             let session_gen = state
                 .store
                 .user_session_gen(&user.id)
@@ -336,6 +339,9 @@ pub async fn post_change_password(
 
     match res {
         Ok(Ok(())) => {
+            let _ = state
+                .store
+                .append_audit_event(&user_id, "account.password_change", &user_id);
             let new_gen = state
                 .store
                 .user_session_gen(&user_id)
@@ -455,6 +461,9 @@ pub async fn post_revoke_device(
     if state.store.revoke_device(&user_id, &device_id).is_err() {
         return plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to revoke device");
     }
+    let _ = state
+        .store
+        .append_audit_event(&user_id, "device.revoke", &device_id);
     state.hub.disconnect_device(&user_id, &device_id);
     redirect_with_cookies("/account", &[])
 }
@@ -485,6 +494,9 @@ pub async fn post_reactivate_device(
             "failed to reactivate device",
         );
     }
+    let _ = state
+        .store
+        .append_audit_event(&user_id, "device.reactivate", &device_id);
     redirect_with_cookies("/account", &[])
 }
 
@@ -515,6 +527,9 @@ pub async fn post_delete_device(
     {
         return plain_no_store(StatusCode::INTERNAL_SERVER_ERROR, "failed to remove device");
     }
+    let _ = state
+        .store
+        .append_audit_event(&user_id, "device.delete", &device_id);
     redirect_with_cookies("/account", &[])
 }
 
