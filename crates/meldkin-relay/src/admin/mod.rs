@@ -13,6 +13,7 @@ use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
+use ring::hmac::{sign, Key, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -40,6 +41,8 @@ pub struct AdminState {
 #[derive(Debug, Deserialize)]
 pub struct AdminLoginForm {
     pub admin_token: String,
+    #[serde(default)]
+    pub totp_code: String,
     #[serde(default)]
     pub csrf_token: String,
 }
@@ -108,6 +111,34 @@ fn admin_enabled(config: &RelayConfig) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn totp_code(secret: &[u8], step: i64) -> String {
+    let counter = (step as u64).to_be_bytes();
+    let tag = sign(&Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret), &counter);
+    let mac = tag.as_ref();
+    let offset = (mac[19] & 0x0f) as usize;
+    let binary = ((mac[offset] & 0x7f) as u32) << 24
+        | (mac[offset + 1] as u32) << 16
+        | (mac[offset + 2] as u32) << 8
+        | (mac[offset + 3] as u32);
+    let code = binary % 1_000_000;
+    format!("{code:06}")
+}
+
+fn verify_totp_code(secret: &[u8], code: &str, now: i64) -> Option<i64> {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let step = now.div_euclid(30);
+    for candidate in [step - 1, step, step + 1] {
+        let expected = totp_code(secret, candidate);
+        if bool::from(expected.as_bytes().ct_eq(trimmed.as_bytes())) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// `GET /admin/login`
 pub async fn get_admin_login(State(state): State<AdminState>) -> Response {
     if admin_enabled(&state.config).is_none() {
@@ -116,7 +147,7 @@ pub async fn get_admin_login(State(state): State<AdminState>) -> Response {
     let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
     html_response(
         StatusCode::OK,
-        render_admin_login_html(&csrf_token, None),
+        render_admin_login_html(&csrf_token, None, state.config.admin_totp_secret.is_some()),
         Some(csrf_cookie),
     )
 }
@@ -130,6 +161,7 @@ pub async fn post_admin_login(
     let Some(expected_token) = admin_enabled(&state.config) else {
         return not_found_no_store();
     };
+    let totp_required = state.config.admin_totp_secret.is_some();
 
     let ip = extract_client_ip(&headers);
     if let Err(retry_after) = state
@@ -150,7 +182,11 @@ pub async fn post_admin_login(
         let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
         return html_response(
             StatusCode::FORBIDDEN,
-            render_admin_login_html(&csrf_token, Some("Invalid or expired form session")),
+            render_admin_login_html(
+                &csrf_token,
+                Some("Invalid or expired form session"),
+                totp_required,
+            ),
             Some(csrf_cookie),
         );
     }
@@ -165,9 +201,41 @@ pub async fn post_admin_login(
         let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
         return html_response(
             StatusCode::UNAUTHORIZED,
-            render_admin_login_html(&csrf_token, Some("Invalid admin token")),
+            render_admin_login_html(&csrf_token, Some("Invalid admin token"), totp_required),
             Some(csrf_cookie),
         );
+    }
+
+    if let Some(secret) = state.config.admin_totp_secret.as_deref() {
+        let Some(step) = verify_totp_code(secret, &form.totp_code, now) else {
+            let _ = state.store.record_login_failure(&key, now);
+            let _ = state
+                .store
+                .append_audit_event("admin", "admin.login_failed", "admin");
+            let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                render_admin_login_html(&csrf_token, Some("Invalid TOTP code"), true),
+                Some(csrf_cookie),
+            );
+        };
+        match state.store.consume_totp_step(step) {
+            Ok(true) => {}
+            Ok(false) => {
+                let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
+                return html_response(
+                    StatusCode::UNAUTHORIZED,
+                    render_admin_login_html(&csrf_token, Some("TOTP code already used"), true),
+                    Some(csrf_cookie),
+                );
+            }
+            Err(_) => {
+                return plain_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to verify TOTP state",
+                );
+            }
+        }
     }
 
     let _ = state.store.clear_login_failures(&key);
@@ -765,11 +833,20 @@ button.btn-sm-danger{color:#fca5a5}
 
 const LOGO_SVG: &str = r#"<div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5l8 7 8-7v14"/></svg></div>"#;
 
-fn render_admin_login_html(csrf_token: &str, error_msg: Option<&str>) -> String {
+fn render_admin_login_html(
+    csrf_token: &str,
+    error_msg: Option<&str>,
+    totp_required: bool,
+) -> String {
     let esc_csrf = html_escape(csrf_token);
     let err_html = error_msg
         .map(|m| format!(r#"<p class="err">{}</p>"#, html_escape(m)))
         .unwrap_or_default();
+    let totp_field = if totp_required {
+        r#"<label>TOTP Code<input type="text" name="totp_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>"#
+    } else {
+        ""
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -785,6 +862,7 @@ fn render_admin_login_html(csrf_token: &str, error_msg: Option<&str>) -> String 
 <form method="post" action="/admin/login">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <label>Admin Token<input type="password" name="admin_token" required autofocus></label>
+  {totp_field}
   <button type="submit" class="btn-full">Sign In</button>
 </form>
 </div></div></body></html>"#
@@ -1126,6 +1204,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: admin_token.map(ToOwned::to_owned),
+            admin_totp_secret: None,
         })
     }
 
@@ -1587,6 +1666,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: Some("admin-secret-pw".to_owned()),
+            admin_totp_secret: None,
         });
         let app = build_router(config, store.clone(), RoutingHub::new());
 
@@ -1795,5 +1875,160 @@ mod tests {
         assert!(audit_html.contains("admin.login"));
         assert!(audit_html.contains("device.revoke"));
         assert!(audit_html.contains("dev-1"));
+    }
+
+    #[test]
+    fn totp_matches_rfc6238_vectors() {
+        let secret = b"12345678901234567890";
+        assert_eq!(totp_code(secret, 59 / 30), "287082");
+        assert_eq!(totp_code(secret, 1_111_111_109 / 30), "081804");
+        assert_eq!(totp_code(secret, 1_234_567_890 / 30), "005924");
+        assert_eq!(totp_code(secret, 2_000_000_000 / 30), "279037");
+        assert_eq!(verify_totp_code(secret, "287082", 59), Some(1));
+        assert_eq!(verify_totp_code(secret, "000000", 59), None);
+        assert_eq!(verify_totp_code(secret, "12345", 59), None);
+        assert_eq!(verify_totp_code(secret, "abcdef", 59), None);
+    }
+
+    #[tokio::test]
+    async fn admin_login_with_totp_enabled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("admin_totp.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        let secret = b"12345678901234567890".to_vec();
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "https://mcp.meldkin.com".to_owned(),
+            jwt_secret: uuid::Uuid::new_v4().to_string(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: false,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: Some("admin-totp-tok".to_owned()),
+            admin_totp_secret: Some(secret.clone()),
+        });
+        let app = build_router(config, store, RoutingHub::new());
+
+        let login_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_page.status(), StatusCode::OK);
+        let csrf_cookie = extract_cookie_header(&login_page);
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(login_html.contains(r#"name="totp_code""#));
+        let csrf = extract_hidden_csrf(&login_html);
+
+        // Wrong TOTP code -> 401 with Invalid TOTP message.
+        let wrong_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-totp-tok&totp_code=000000&csrf_token={csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_res.status(), StatusCode::UNAUTHORIZED);
+        let wrong_csrf_cookie = extract_cookie_header(&wrong_res);
+        let wrong_html = String::from_utf8(
+            to_bytes(wrong_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(wrong_html.contains("Invalid TOTP"));
+        let next_csrf = extract_hidden_csrf(&wrong_html);
+
+        // Valid TOTP code -> 303 redirect to /admin.
+        let step = now_unix_secs().div_euclid(30);
+        let code = totp_code(&secret, step);
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &wrong_csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-totp-tok&totp_code={code}&csrf_token={next_csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            ok_res.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/admin")
+        );
+
+        // Replaying the same TOTP code -> 401 with already used message.
+        let login_page2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csrf_cookie2 = extract_cookie_header(&login_page2);
+        let login_html2 = String::from_utf8(
+            to_bytes(login_page2.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let csrf2 = extract_hidden_csrf(&login_html2);
+
+        let replay_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &csrf_cookie2)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-totp-tok&totp_code={code}&csrf_token={csrf2}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_res.status(), StatusCode::UNAUTHORIZED);
+        let replay_html = String::from_utf8(
+            to_bytes(replay_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(replay_html.contains("already used"));
     }
 }

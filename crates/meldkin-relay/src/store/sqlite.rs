@@ -372,6 +372,11 @@ impl SqliteStore {
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS admin_totp_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_step INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -1821,6 +1826,30 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Consumes a TOTP time step monotonically so each code can be used at most once.
+    pub fn consume_totp_step(&self, step: i64) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let last: i64 = tx
+            .query_row(
+                "SELECT last_step FROM admin_totp_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(i64::MIN);
+        if step <= last {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO admin_totp_state (id, last_step) VALUES (1, ?1)",
+            params![step],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Appends a tamper-evident audit event to `audit_log`, chained to the previous entry hash.
     pub fn append_audit_event(
         &self,
@@ -2724,5 +2753,16 @@ mod tests {
         assert_eq!(events[1].action, "device.revoke");
         assert_eq!(events[1].target, "dev-1");
         assert_eq!(events[1].entry_hash.len(), 64);
+    }
+
+    #[test]
+    fn consume_totp_step_rejects_replay() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("totp_step.db")).expect("open");
+
+        assert!(store.consume_totp_step(100).expect("step 100"));
+        assert!(!store.consume_totp_step(100).expect("replay 100"));
+        assert!(!store.consume_totp_step(99).expect("older step 99"));
+        assert!(store.consume_totp_step(101).expect("newer step 101"));
     }
 }

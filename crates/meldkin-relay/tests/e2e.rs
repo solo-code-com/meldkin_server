@@ -75,6 +75,7 @@ async fn spawn_test_relay(
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -623,6 +624,7 @@ async fn anti_abuse_rate_limit_device_cap_and_idle_timeout() {
         ws_idle_timeout_secs: 1,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -726,6 +728,7 @@ async fn unlimited_plan_bypasses_free_tier_limits_across_mcp_ws_and_feedback() {
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub);
@@ -899,6 +902,7 @@ async fn multi_device_oauth_routing_revocation_and_legacy_client_e2e() {
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -1300,6 +1304,7 @@ async fn multi_device_oauth_authorize_callback_token_exchange_and_mcp_e2e() {
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let hub = RoutingHub::new();
     let app = build_router(Arc::clone(&config), store.clone(), hub.clone());
@@ -2079,6 +2084,7 @@ async fn legacy_vps_schema_migration_requires_reauth_for_unverified_tokens() {
         ws_idle_timeout_secs: 0,
         beta_signup_enabled: true,
         admin_token: None,
+        admin_totp_secret: None,
     });
     let app = build_router(config, store, RoutingHub::new());
     tokio::spawn(async move {

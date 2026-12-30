@@ -71,6 +71,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let state = OAuthState {
             config: cfg,

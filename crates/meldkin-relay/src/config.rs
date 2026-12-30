@@ -3,6 +3,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+
 /// Default bind socket for `meldkin-relay`.
 pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:8080";
 /// Default public base URL used for OAuth issuer and RFC 9728 metadata.
@@ -42,6 +45,24 @@ pub struct RelayConfig {
     pub ws_idle_timeout_secs: u64,
     pub beta_signup_enabled: bool,
     pub admin_token: Option<String>,
+    pub admin_totp_secret: Option<Vec<u8>>,
+}
+
+fn parse_totp_secret(raw: Option<String>) -> Result<Option<Vec<u8>>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let decoded = STANDARD
+        .decode(trimmed)
+        .map_err(|_| "MELDKIN_ADMIN_TOTP_SECRET must be base64 of at least 16 bytes".to_owned())?;
+    if decoded.len() < 16 {
+        return Err("MELDKIN_ADMIN_TOTP_SECRET must be base64 of at least 16 bytes".to_owned());
+    }
+    Ok(Some(decoded))
 }
 
 impl RelayConfig {
@@ -113,6 +134,8 @@ impl RelayConfig {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
 
+        let admin_totp_secret = parse_totp_secret(std::env::var("MELDKIN_ADMIN_TOTP_SECRET").ok())?;
+
         Ok(Self {
             bind_addr,
             public_base_url,
@@ -125,6 +148,7 @@ impl RelayConfig {
             ws_idle_timeout_secs,
             beta_signup_enabled,
             admin_token,
+            admin_totp_secret,
         })
     }
 }
@@ -164,5 +188,23 @@ mod tests {
             Some(v) => std::env::set_var("MELDKIN_JWT_SECRET", v),
             None => std::env::remove_var("MELDKIN_JWT_SECRET"),
         }
+    }
+
+    #[test]
+    fn parse_totp_secret_accepts_and_rejects() {
+        assert_eq!(parse_totp_secret(None).expect("none"), None);
+        assert_eq!(parse_totp_secret(Some(String::new())).expect("empty"), None);
+        assert_eq!(
+            parse_totp_secret(Some("   ".to_owned())).expect("whitespace"),
+            None
+        );
+
+        let encoded_20_zeros = STANDARD.encode([0_u8; 20]);
+        assert_eq!(
+            parse_totp_secret(Some(encoded_20_zeros)).expect("20 zeros"),
+            Some(vec![0_u8; 20])
+        );
+
+        assert!(parse_totp_secret(Some("AAAA".to_owned())).is_err());
     }
 }

@@ -218,6 +218,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         OAuthState {
             config: cfg,
@@ -290,6 +291,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         };
         assert!(
             validate_redirect_uri("https://vertexaisearch.cloud.google.com/oauth/cb", &cfg).is_ok()

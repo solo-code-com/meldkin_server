@@ -48,7 +48,7 @@ Only the controls listed below are implemented today.
 - **Encrypted backups (S9 partial):** `meldkin-relay backup <db> <out>` takes a consistent `VACUUM INTO` SQLite snapshot and seals it with AES-256-GCM (random 12-byte nonce, `MKBK1` header, 0600 permissions on Unix); `meldkin-relay restore <in> <out_db>` authenticates the tag, checks `PRAGMA integrity_check` and refuses to overwrite an existing destination; the key is supplied via `MELDKIN_BACKUP_KEY` (base64 32 bytes). The decrypted plaintext buffer is zeroized after writing and the temporary plaintext snapshot file is overwritten with zeros before removal.
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET` (overridable with env `MELDKIN_JWT_ED25519_SEED`, a base64 32-byte seed; when unset the key is derived from `MELDKIN_JWT_SECRET` for backward compatibility), `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
-- **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
+- **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial). Optional admin TOTP (S7): when `MELDKIN_ADMIN_TOTP_SECRET` (base64, at least 16 bytes) is set, `POST /admin/login` also requires a 6-digit RFC 6238 code (30-second step, +/-1 window, HMAC-SHA1, constant-time compare) and replay of an accepted step is rejected through the `admin_totp_state` table.
 - **Security response headers:** HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, X-Frame-Options and a strict Content-Security-Policy (`default-src 'none'`, `'self'`-only style/script, `frame-ancestors 'none'`) added on every relay response; portal/admin/consent CSS and the pair auto-submit script are served as external `/assets` files with no inline style or script (S6 partial).
 - **Audit hash chain (S10 partial):** `audit_log` table stores security events chained by `prev_hash` and `entry_hash` (SHA-256 over `prev_hash`, `created_at`, `actor`, `action`, `target`); `verify_audit_chain` detects tampering; events cover account login, password change, device revoke/reactivate/delete, and admin login, `login_failed`, `user_plan`, `reset_password`, `feedback_delete`; no emails, IPs or tokens are stored; an admin-only page at `GET /admin/audit` shows the chain validity (entries count or tampering warning) and the latest 100 events with escaped fields and truncated entry hashes.
 
@@ -68,7 +68,7 @@ Only the controls listed below are implemented today.
 
 - **No end-to-end payload encryption:** TLS terminates at Cloudflare and at the relay, so JSON-RPC frames are visible in plaintext in relay RAM while routed. A relay-blind payload path (S11) is not implemented.
 - **No third-party audit:** No external security audit has been conducted yet.
-- **In-memory rate limiting:** Rate limiting is in-memory per relay instance plus a persistent login lockout table (S7 partial); optional TOTP/WebAuthn is still planned.
+- **In-memory rate limiting:** Rate limiting is in-memory per relay instance plus a persistent login lockout table (S7 partial); optional admin TOTP is implemented and WebAuthn is not implemented yet.
 - **Backup operations:** Encrypted snapshot and restore are implemented (S9 partial); scheduled offsite backups and backup key custody remain operator tasks, and no backup key is stored on the relay host by default.
 - **No HSM/KMS:** Hardware security modules or managed KMS are not used.
 
@@ -80,7 +80,7 @@ Only the controls listed below are implemented today.
 | S3 | OS keychain device token storage | Partially implemented (DPAPI at rest, token rotation on re-pair and memory zeroization; OS keychain storage and periodic rotation pending) |
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
-| S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
+| S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff and optional admin TOTP done; WebAuthn pending) |
 | S9 | Encrypted backups | Partially implemented (encrypted snapshot/restore CLI with tests; scheduled offsite backup and key custody pending) |
 | S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain done; external probe and alerting pending) |
 | S11 | Relay-blind payload path | Planned |

@@ -1412,6 +1412,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: false,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let listener_disabled = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr_disabled = listener_disabled.local_addr().expect("addr");
@@ -1464,6 +1465,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let hub = RoutingHub::new();
         let app = build_router(cfg, store.clone(), hub.clone());
@@ -1710,6 +1712,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let hub = RoutingHub::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1977,6 +1980,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let hub = RoutingHub::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2235,6 +2239,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -2374,6 +2379,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

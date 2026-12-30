@@ -311,6 +311,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let app = build_router(config, store, RoutingHub::new());
         let resp = app
@@ -348,6 +349,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let app = build_router(config, store, RoutingHub::new());
         let oversized = serde_json::json!({
@@ -388,6 +390,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let app = build_router(config, store, RoutingHub::new());
         let resp = app
@@ -445,6 +448,7 @@ mod tests {
             ws_idle_timeout_secs: 0,
             beta_signup_enabled: true,
             admin_token: None,
+            admin_totp_secret: None,
         });
         let app = build_router(config, store, RoutingHub::new());
 
