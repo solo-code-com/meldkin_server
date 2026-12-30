@@ -7,7 +7,7 @@ COPY crates ./crates
 ARG MELDKIN_BUILD_COMMIT=unknown
 ENV MELDKIN_BUILD_COMMIT=${MELDKIN_BUILD_COMMIT}
 
-RUN cargo build --release -p meldkin-relay
+RUN cargo build --release --locked -p meldkin-relay
 
 FROM debian:bookworm-slim
 

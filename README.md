@@ -48,7 +48,7 @@ python .github/scripts/security_scan.py .
 
 ## Security and transparency
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment security notes, and [TRANSPARENCY.md](TRANSPARENCY.md) for what the relay can and cannot see.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and deployment security notes, [TRANSPARENCY.md](TRANSPARENCY.md) for what the relay can and cannot see, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the assets, trust boundaries and accepted limits.
 
 ## License
 
