@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::header::{CONTENT_TYPE, HOST};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
@@ -138,6 +138,7 @@ pub fn build_router(state: DashboardState) -> Router {
             get(get_inbox_item).delete(delete_inbox_item),
         )
         .route("/inbox/{name}/status", post(post_inbox_status))
+        .layer(middleware::from_fn_with_state(state.clone(), origin_guard))
         .layer(middleware::from_fn_with_state(state.clone(), token_guard));
 
     Router::new()
@@ -201,6 +202,49 @@ async fn host_guard(State(state): State<DashboardState>, req: Request, next: Nex
         )
             .into_response();
     }
+    next.run(req).await
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let trimmed = origin.trim();
+    trimmed == format!("http://127.0.0.1:{port}")
+        || trimmed == format!("http://localhost:{port}")
+        || trimmed == format!("http://[::1]:{port}")
+}
+
+fn forbidden_origin_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "forbidden origin" })),
+    )
+        .into_response()
+}
+
+async fn origin_guard(State(state): State<DashboardState>, req: Request, next: Next) -> Response {
+    if !matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return next.run(req).await;
+    }
+
+    if let Some(origin) = req.headers().get(ORIGIN) {
+        let origin_ok = origin
+            .to_str()
+            .ok()
+            .is_some_and(|o| is_allowed_origin(o, state.port));
+        if !origin_ok {
+            return forbidden_origin_response();
+        }
+    } else if req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return forbidden_origin_response();
+    }
+
     next.run(req).await
 }
 
@@ -3544,5 +3588,74 @@ mod tests {
             .unwrap();
         let s3 = fetch_status(app, state.token.clone()).await;
         assert!(s3["config_revision"].as_u64().unwrap() > cfg_rev0);
+    }
+
+    #[tokio::test]
+    async fn origin_guard_enforces_origin_and_sec_fetch_site_on_unsafe_methods() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        // 1. POST /api/config with valid token and evil Origin -> 403.
+        let evil_origin_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(ORIGIN, "http://evil.example")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let evil_origin_resp = app.clone().oneshot(evil_origin_req).await.expect("resp");
+        assert_eq!(evil_origin_resp.status(), StatusCode::FORBIDDEN);
+        let evil_body = to_bytes(evil_origin_resp.into_body(), 16 * 1024)
+            .await
+            .expect("body");
+        let evil_json: Value = serde_json::from_slice(&evil_body).expect("json");
+        assert_eq!(evil_json["error"], "forbidden origin");
+
+        // 2. POST /api/config with valid token and allowed Origin -> 200.
+        let ok_origin_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(ORIGIN, format!("http://127.0.0.1:{}", state.port))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let ok_origin_resp = app.clone().oneshot(ok_origin_req).await.expect("resp");
+        assert_eq!(ok_origin_resp.status(), StatusCode::OK);
+
+        // 3a. POST /api/config with valid token, no Origin, Sec-Fetch-Site: cross-site -> 403.
+        let cross_site_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header("sec-fetch-site", "cross-site")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let cross_site_resp = app.clone().oneshot(cross_site_req).await.expect("resp");
+        assert_eq!(cross_site_resp.status(), StatusCode::FORBIDDEN);
+        let cross_body = to_bytes(cross_site_resp.into_body(), 16 * 1024)
+            .await
+            .expect("body");
+        let cross_json: Value = serde_json::from_slice(&cross_body).expect("json");
+        assert_eq!(cross_json["error"], "forbidden origin");
+
+        // 3b. POST /api/config with valid token, no Origin, Sec-Fetch-Site: same-origin -> 200.
+        let same_origin_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config")
+            .header(HOST, format!("127.0.0.1:{}", state.port))
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header("sec-fetch-site", "same-origin")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"device_token":"tok_abc_4321"}"#))
+            .expect("req");
+        let same_origin_resp = app.oneshot(same_origin_req).await.expect("resp");
+        assert_eq!(same_origin_resp.status(), StatusCode::OK);
     }
 }
