@@ -1,0 +1,85 @@
+# Meldkin Threat Model
+
+## 1. Scope and Data Flow
+
+Meldkin connects AI web clients to local developer workspaces through a hosted relay:
+
+```text
+AI Web Client (Gemini / Claude / ChatGPT)
+  -> HTTPS POST https://mcp.meldkin.com/mcp
+  -> Cloudflare Edge (TLS termination)
+  -> Cloudflare Tunnel
+  -> meldkin-relay (Axum; OAuth 2.1 PKCE + DCR, /ws/client WebSocket hub, SQLite)
+  -> WSS
+  -> Desktop Client (meldkin-tauri + meldkin-desktop lib, same process)
+  -> Local Workspace Roots
+```
+
+- **Repositories:** Client in `solo-code-com/meldkin_client`; server in `solo-code-com/meldkin_server`.
+- **Local Dashboard:** Binds to `127.0.0.1` only.
+
+## 2. Assets
+
+- **Workspace data:** Workspace file contents, prompts, and tool outputs.
+- **Authentication & session secrets:** OAuth access/refresh tokens, device tokens, and admin token.
+- **Account credentials:** Account email and Argon2 password hash.
+- **Server state:** Relay SQLite database and database backups.
+- **Client configuration:** Desktop configuration storing `device_token`.
+
+## 3. Trust Boundaries and Adversaries
+
+- **Unauthenticated internet:** External attackers targeting `mcp.meldkin.com` or OAuth/DCR endpoints.
+- **Authenticated tenant:** One authenticated user attempting to access or disrupt another tenant's sessions or devices.
+- **Relay operator:** Curious or compromised operator with access to relay host memory, database, or backups.
+- **Cloudflare edge:** Edge proxy terminating external TLS before forwarding via Cloudflare Tunnel.
+- **Local machine / device:** Malicious local process on the user's machine, or a stolen device.
+- **Supply chain:** Attacker targeting third-party dependencies or CI/CD workflows.
+
+## 4. Implemented Controls
+
+Only the controls listed below are implemented today.
+
+### Relay
+- **OAuth & DCR:** OAuth 2.1 with PKCE (`S256`), Dynamic Client Registration (DCR) with redirect-host allowlist and caps, per-IP DCR rate limit of `20/min`, and authorize CSRF cookie.
+- **Passwords & token storage:** Argon2 password hashing; SHA-256 hashed device tokens, authorization codes, and refresh tokens.
+- **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
+- **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows.
+- **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
+
+### Desktop
+- **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
+- **Output & command safety:** `SecretRedactor` applied to outputs; `150 KB` payload cap with redaction performed before truncation; safe git flags (such as `core.fsmonitor=false`).
+- **Local dashboard hardening:** Loopback binding to `127.0.0.1` with `Host` header check, constant-time `x-dashboard-token` validation, and `Origin`/`Sec-Fetch-Site` mutation guard (S8).
+
+### Supply Chain and Transparency
+- **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
+- **Build & release provenance:** Services pin actions by commit SHA with `--locked` builds and `cargo-deny` (S5); GHCR public image built from tagged commits with provenance and SBOM attestations; CycloneDX SBOM attached to each release.
+- **Runtime build verification:** `GET /version` returns the running version and build commit.
+
+## 5. Accepted Limits and Non-Goals
+
+- **No end-to-end payload encryption:** TLS terminates at Cloudflare and at the relay, so JSON-RPC frames are visible in plaintext in relay RAM while routed. A relay-blind payload path (S11) is not implemented.
+- **No third-party audit:** No external security audit has been conducted yet.
+- **In-memory rate limiting:** Rate limiting is in-memory per relay instance; persistent lockout/backoff and TOTP/WebAuthn are planned, not implemented.
+- **Unencrypted backups:** Database backups are not yet encrypted (planned).
+- **No HSM/KMS:** Hardware security modules or managed KMS are not used.
+
+## 6. Security Roadmap (Planned, Not Implemented)
+
+| ID | Planned Control | Status |
+|----|-----------------|--------|
+| S1 | Asymmetric JWT / JWKS | Planned |
+| S3 | OS keychain device token storage | Planned |
+| S4 | Signed update manifest | Planned |
+| S6 | Build and edge hardening | Planned |
+| S7 | Persistent lockout and optional 2FA | Planned |
+| S9 | Encrypted backups | Planned |
+| S10 | Monitoring probes | Planned |
+| S11 | Relay-blind payload path | Planned |
+
+## 7. Verification
+
+- **Workspace tests:** `cargo test --workspace`
+- **Repository security scan:** `python .github/scripts/security_scan.py .`
+- **Deployed version check:** `curl https://mcp.meldkin.com/version` and compare the reported version/commit against the release tag.
+- **Container verification:** Compare the deployed Docker image digest against the digest published in the GitHub release.
