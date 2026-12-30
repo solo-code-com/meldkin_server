@@ -1021,13 +1021,14 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-const PORTAL_CSS: &str = r#"
+pub(crate) const PORTAL_CSS: &str = r#"
 :root{--bg:#09090b;--card:#111114;--elev:#18181b;--border:rgba(244,244,245,.08);--border-s:#27272a;--text:#f4f4f5;--muted:#a1a1aa;--emerald:#10b981;--emerald-bg:rgba(16,185,129,.14);--red:#ef4444;--red-bg:rgba(239,68,68,.14)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.5;padding:32px 16px}
 .auth-wrap{max-width:440px;margin:0 auto}
 .wrap{max-width:880px;margin:0 auto}
 .brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.brand-tight{margin-bottom:0}
 .logo{width:32px;height:32px;border-radius:8px;background:var(--emerald-bg);border:1px solid rgba(16,185,129,.35);color:var(--emerald);display:grid;place-items:center}
 .brand-name{font-weight:600;font-size:16px;letter-spacing:-.01em}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:22px;margin-bottom:16px}
@@ -1054,8 +1055,15 @@ th{color:var(--muted);font-size:12px;font-weight:500}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border-s);background:var(--elev);color:var(--muted)}
 .pill.on{color:var(--emerald);background:var(--emerald-bg);border-color:rgba(16,185,129,.35)}
 .pill.rev{color:var(--red);background:var(--red-bg);border-color:rgba(239,68,68,.35)}
+.inline-form{display:inline}
+.inline-form-gap{margin-left:6px}
+.note-gap{margin-top:14px;margin-bottom:0}
+.msg-ok{color:#6ee7b7;font-size:13px}
+.msg-err{color:#fca5a5;font-size:13px}
 @media(max-width:640px){.form-row{grid-template-columns:1fr}}
 "#;
+
+pub(crate) const PAIR_AUTOSUBMIT_JS: &str = "document.getElementById('pair-form').submit();\n";
 
 const LOGO_SVG: &str = r#"<div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5l8 7 8-7v14"/></svg></div>"#;
 
@@ -1080,7 +1088,7 @@ fn render_register_html(csrf_token: &str, next: &str, error_msg: Option<&str>) -
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Beta Registration</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="auth-wrap">
 <div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
@@ -1096,7 +1104,7 @@ fn render_register_html(csrf_token: &str, next: &str, error_msg: Option<&str>) -
   <label>Password (min 10 chars)<input type="password" name="password" minlength="10" required></label>
   <button type="submit" class="btn-full">Create Beta Account</button>
 </form>
-<p style="margin-top:14px;margin-bottom:0"><a href="{esc_login_href}">Already have an account? Sign in</a></p>
+<p class="note-gap"><a href="{esc_login_href}">Already have an account? Sign in</a></p>
 </div></div></body></html>"#
     )
 }
@@ -1122,7 +1130,7 @@ fn render_login_html(
             reg_url.query().map(|q| format!("?{q}")).unwrap_or_default()
         ));
         format!(
-            r#"<p style="margin-top:14px;margin-bottom:0"><a href="{esc_reg_href}">Have an invite code? Register here</a></p>"#
+            r#"<p class="note-gap"><a href="{esc_reg_href}">Have an invite code? Register here</a></p>"#
         )
     } else {
         String::new()
@@ -1131,7 +1139,7 @@ fn render_login_html(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Sign In</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="auth-wrap">
 <div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
@@ -1166,7 +1174,7 @@ fn render_pair_confirm_html(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Pair Desktop Device</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="auth-wrap">
 <div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
@@ -1191,7 +1199,7 @@ fn render_pair_upgrade_required_html() -> String {
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Desktop Update Required</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="auth-wrap">
 <div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
@@ -1217,7 +1225,7 @@ fn render_pair_postback_html(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Completing Pairing</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="auth-wrap">
 <div class="brand">{LOGO_SVG}<span class="brand-name">Meldkin Cloud Relay</span></div>
@@ -1231,7 +1239,7 @@ fn render_pair_postback_html(
   <button type="submit" class="btn-full">Complete Connection</button>
 </form>
 </div></div>
-<script>document.getElementById("pair-form").submit();</script>
+<script src="/assets/pair.js"></script>
 </body></html>"#
     )
 }
@@ -1248,14 +1256,8 @@ fn render_account_html(
     let esc_csrf = html_escape(csrf_token);
 
     let pw_banner = match password_notice {
-        Some((true, msg)) => format!(
-            r#"<p style="color:#6ee7b7;font-size:13px">{}</p>"#,
-            html_escape(msg)
-        ),
-        Some((false, msg)) => format!(
-            r#"<p style="color:#fca5a5;font-size:13px">{}</p>"#,
-            html_escape(msg)
-        ),
+        Some((true, msg)) => format!(r#"<p class="msg-ok">{}</p>"#, html_escape(msg)),
+        Some((false, msg)) => format!(r#"<p class="msg-err">{}</p>"#, html_escape(msg)),
         None => String::new(),
     };
 
@@ -1288,18 +1290,18 @@ fn render_account_html(
         };
         let action = if d.revoked_at.is_none() {
             format!(
-                r#"<form method="post" action="/account/devices/{esc_id}/revoke" style="display:inline">
+                r#"<form method="post" action="/account/devices/{esc_id}/revoke" class="inline-form">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <button type="submit" class="danger">Revoke</button>
 </form>"#
             )
         } else {
             format!(
-                r#"<form method="post" action="/account/devices/{esc_id}/reactivate" style="display:inline">
+                r#"<form method="post" action="/account/devices/{esc_id}/reactivate" class="inline-form">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <button type="submit" class="secondary">Reactivate</button>
 </form>
-<form method="post" action="/account/devices/{esc_id}/delete" style="display:inline;margin-left:6px">
+<form method="post" action="/account/devices/{esc_id}/delete" class="inline-form inline-form-gap">
   <input type="hidden" name="csrf_token" value="{esc_csrf}">
   <button type="submit" class="danger">Remove</button>
 </form>"#
@@ -1314,11 +1316,11 @@ fn render_account_html(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/icon.png"><title>Meldkin Account</title>
-<style>{PORTAL_CSS}</style>
+<link rel="stylesheet" href="/assets/portal.css">
 </head>
 <body><div class="wrap">
 <div class="card row">
-  <div class="brand" style="margin-bottom:0">{LOGO_SVG}<div><div class="brand-name">Meldkin Account Portal</div></div></div>
+  <div class="brand brand-tight">{LOGO_SVG}<div><div class="brand-name">Meldkin Account Portal</div></div></div>
   <form method="post" action="/account/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary">Sign Out</button></form>
 </div>
 {created_banner}

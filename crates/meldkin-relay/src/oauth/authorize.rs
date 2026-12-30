@@ -483,6 +483,26 @@ fn sort_devices_online_first(
     devices.sort_by_key(|d| usize::from(!online_ids.contains(&d.id)));
 }
 
+pub(crate) const AUTHORIZE_CSS: &str = r#"
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; padding: 32px 16px; font-size: 14px; line-height: 1.5; }
+.wrap { max-width: 460px; margin: 0 auto; }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; font-size: 16px; }
+.logo { width: 32px; height: 32px; border-radius: 8px; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #10b981; display: grid; place-items: center; }
+.card { background: #111114; padding: 22px; border-radius: 12px; border: 1px solid rgba(244, 244, 245, 0.08); }
+h2 { margin: 0 0 8px; font-size: 18px; }
+p { margin: 0 0 14px; color: #a1a1aa; font-size: 13px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #09090b; border: 1px solid rgba(244, 244, 245, 0.08); padding: 2px 6px; border-radius: 5px; color: #10b981; }
+label { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; font-size: 13px; color: #a1a1aa; }
+input, select { width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid #27272a; background: #09090b; color: #f4f4f5; font-size: 13px; }
+.dev-list { margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px; }
+.dev-list .lbl { font-size: 13px; color: #a1a1aa; }
+.dev-check { flex-direction: row; align-items: center; gap: 8px; margin: 0; font-size: 12px; color: #e4e4e7; }
+.dev-check input { width: auto; }
+button { width: 100%; padding: 10px; border: none; border-radius: 6px; background: #10b981; color: #022c22; font-weight: 600; cursor: pointer; margin-top: 4px; }
+.err { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+"#;
+
 #[allow(clippy::too_many_arguments)]
 fn render_consent_html(
     client_id: &str,
@@ -587,25 +607,7 @@ fn render_consent_html(
   <title>Authorize Meldkin MCP</title>
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="/icon.png">
-  <style>
-    * {{ box-sizing: border-box; }}
-    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; padding: 32px 16px; font-size: 14px; line-height: 1.5; }}
-    .wrap {{ max-width: 460px; margin: 0 auto; }}
-    .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; font-size: 16px; }}
-    .logo {{ width: 32px; height: 32px; border-radius: 8px; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #10b981; display: grid; place-items: center; }}
-    .card {{ background: #111114; padding: 22px; border-radius: 12px; border: 1px solid rgba(244, 244, 245, 0.08); }}
-    h2 {{ margin: 0 0 8px; font-size: 18px; }}
-    p {{ margin: 0 0 14px; color: #a1a1aa; font-size: 13px; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #09090b; border: 1px solid rgba(244, 244, 245, 0.08); padding: 2px 6px; border-radius: 5px; color: #10b981; }}
-    label {{ display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; font-size: 13px; color: #a1a1aa; }}
-    input, select {{ width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid #27272a; background: #09090b; color: #f4f4f5; font-size: 13px; }}
-    .dev-list {{ margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px; }}
-    .dev-list .lbl {{ font-size: 13px; color: #a1a1aa; }}
-    .dev-check {{ flex-direction: row; align-items: center; gap: 8px; margin: 0; font-size: 12px; color: #e4e4e7; }}
-    .dev-check input {{ width: auto; }}
-    button {{ width: 100%; padding: 10px; border: none; border-radius: 6px; background: #10b981; color: #022c22; font-weight: 600; cursor: pointer; margin-top: 4px; }}
-    .err {{ background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }}
-  </style>
+  <link rel="stylesheet" href="/assets/authorize.css">
 </head>
 <body>
   <div class="wrap">

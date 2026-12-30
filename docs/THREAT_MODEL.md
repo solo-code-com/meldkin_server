@@ -48,7 +48,7 @@ Only the controls listed below are implemented today.
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET` (overridable with env `MELDKIN_JWT_ED25519_SEED`, a base64 32-byte seed; when unset the key is derived from `MELDKIN_JWT_SECRET` for backward compatibility), `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
 - **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
-- **Security response headers:** HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy and X-Frame-Options added on every relay response (S6 partial).
+- **Security response headers:** HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, X-Frame-Options and a strict Content-Security-Policy (`default-src 'none'`, `'self'`-only style/script, `frame-ancestors 'none'`) added on every relay response; portal/admin/consent CSS and the pair auto-submit script are served as external `/assets` files with no inline style or script (S6 partial).
 - **Audit hash chain (S10 partial):** `audit_log` table stores security events chained by `prev_hash` and `entry_hash` (SHA-256 over `prev_hash`, `created_at`, `actor`, `action`, `target`); `verify_audit_chain` detects tampering; events cover account login, password change, device revoke/reactivate/delete, and admin login, `login_failed`, `user_plan`, `reset_password`, `feedback_delete`; no emails, IPs or tokens are stored.
 
 ### Desktop
@@ -78,7 +78,7 @@ Only the controls listed below are implemented today.
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify, optional MELDKIN_JWT_ED25519_SEED override) |
 | S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
-| S6 | Build and edge hardening | Partially implemented (body/WebSocket caps and security headers done; HSTS, strict CSP, edge allowlists pending) |
+| S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
 | S9 | Encrypted backups | Planned |
 | S10 | Monitoring probes and tamper-evident audit log | Partially implemented (audit hash chain done; external probe and alerting pending) |

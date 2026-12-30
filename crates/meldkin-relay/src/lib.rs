@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -166,6 +166,10 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route("/favicon.ico", get(serve_favicon_ico))
         .route("/icon.png", get(serve_icon_png))
         .route("/apple-touch-icon.png", get(serve_icon_png))
+        .route("/assets/portal.css", get(serve_portal_css))
+        .route("/assets/admin.css", get(serve_admin_css))
+        .route("/assets/authorize.css", get(serve_authorize_css))
+        .route("/assets/pair.js", get(serve_pair_js))
         .merge(oauth_router)
         .merge(hub_router)
         .merge(account_router)
@@ -198,6 +202,39 @@ fn serve_icon_bytes(bytes: &'static [u8], content_type: &'static str) -> Respons
     resp
 }
 
+async fn serve_portal_css() -> Response {
+    serve_asset_text(crate::account::PORTAL_CSS, "text/css; charset=utf-8")
+}
+
+async fn serve_admin_css() -> Response {
+    serve_asset_text(crate::admin::ADMIN_CSS, "text/css; charset=utf-8")
+}
+
+async fn serve_authorize_css() -> Response {
+    serve_asset_text(
+        crate::oauth::authorize::AUTHORIZE_CSS,
+        "text/css; charset=utf-8",
+    )
+}
+
+async fn serve_pair_js() -> Response {
+    serve_asset_text(
+        crate::account::PAIR_AUTOSUBMIT_JS,
+        "application/javascript; charset=utf-8",
+    )
+}
+
+fn serve_asset_text(body: &'static str, content_type: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    resp
+}
+
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -220,6 +257,11 @@ async fn security_headers(req: Request, next: Next) -> Response {
     headers
         .entry(X_FRAME_OPTIONS)
         .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; connect-src 'self'; object-src 'none'",
+        ));
     resp
 }
 
@@ -376,5 +418,65 @@ mod tests {
             headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
             Some("DENY")
         );
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .expect("content-security-policy header");
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+    }
+
+    #[tokio::test]
+    async fn static_css_and_js_assets_are_served_with_expected_content_types() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("relay-assets-test.db");
+        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1:0".to_owned(),
+            jwt_secret: "test-secret-key".to_owned(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let app = build_router(config, store, RoutingHub::new());
+
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/portal.css")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        assert!(css_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/css")));
+
+        let js_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/pair.js")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert!(js_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("javascript")));
     }
 }

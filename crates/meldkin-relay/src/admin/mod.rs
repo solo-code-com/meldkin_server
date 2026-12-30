@@ -688,13 +688,14 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-const ADMIN_CSS: &str = r#"
+pub(crate) const ADMIN_CSS: &str = r#"
 :root{--bg:#09090b;--card:#111114;--elev:#18181b;--border:rgba(244,244,245,.08);--border-s:#27272a;--text:#f4f4f5;--muted:#a1a1aa;--emerald:#10b981;--emerald-bg:rgba(16,185,129,.14);--red:#ef4444;--red-bg:rgba(239,68,68,.14)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.5;padding:28px 16px}
 .auth-wrap{max-width:440px;margin:0 auto}
 .wrap{max-width:1040px;margin:0 auto}
 .brand{display:flex;align-items:center;gap:10px}
+.brand-gap{margin-bottom:18px}
 .logo{width:32px;height:32px;border-radius:8px;background:var(--emerald-bg);border:1px solid rgba(16,185,129,.35);color:var(--emerald);display:grid;place-items:center}
 .brand-name{font-weight:600;font-size:16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:16px}
@@ -720,6 +721,14 @@ th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border);font
 th{color:var(--muted);font-size:12px;font-weight:500}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border-s);background:var(--elev);color:var(--muted)}
 .pill.on{color:var(--emerald);background:var(--emerald-bg);border-color:rgba(16,185,129,.35)}
+.pill-warn{color:#fbbf24;border-color:rgba(251,191,36,.35)}
+.pill-danger{color:#fca5a5;border-color:rgba(239,68,68,.35)}
+.inline-form{margin:0}
+.form-inline-label{margin:0}
+.row-actions,.cell-actions{display:flex;gap:6px;flex-wrap:wrap}
+.kpi-pre{white-space:pre-wrap;margin-top:4px;max-width:460px}
+.btn-sm{padding:4px 8px;font-size:11px}
+button.btn-sm-danger{color:#fca5a5}
 @media(max-width:780px){.kpi-grid,.form-row{grid-template-columns:1fr}}
 "#;
 
@@ -734,10 +743,10 @@ fn render_admin_login_html(csrf_token: &str, error_msg: Option<&str>) -> String 
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Admin Sign In</title>
-<style>{ADMIN_CSS}</style>
+<link rel="stylesheet" href="/assets/admin.css">
 </head>
 <body><div class="auth-wrap">
-<div class="brand" style="margin-bottom:18px">{LOGO_SVG}<span class="brand-name">Meldkin Admin Reports</span></div>
+<div class="brand brand-gap">{LOGO_SVG}<span class="brand-name">Meldkin Admin Reports</span></div>
 <div class="card">
 <h2>Owner Sign In</h2>
 <p>Restricted operator analytics &amp; invite management.</p>
@@ -829,7 +838,7 @@ fn render_admin_html(
             ("unlimited", "Upgrade Unlimited", "")
         };
         user_rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{plan_pill}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td style="display:flex;gap:6px;flex-wrap:wrap"><form method="post" action="/admin/users/{esc_uid}/plan" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><input type="hidden" name="plan" value="{target_plan}"><button type="submit" class="{btn_cls}" style="padding:4px 8px;font-size:11px">{btn_label}</button></form><form method="post" action="/admin/users/{esc_uid}/reset-password" style="margin:0"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary" style="padding:4px 8px;font-size:11px">Reset Password</button></form></td></tr>"#,
+            r#"<tr><td>{}</td><td>{plan_pill}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class="cell-actions"><form method="post" action="/admin/users/{esc_uid}/plan" class="inline-form"><input type="hidden" name="csrf_token" value="{esc_csrf}"><input type="hidden" name="plan" value="{target_plan}"><button type="submit" class="{btn_cls} btn-sm">{btn_label}</button></form><form method="post" action="/admin/users/{esc_uid}/reset-password" class="inline-form"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary btn-sm">Reset Password</button></form></td></tr>"#,
             html_escape(&u.email),
             u.device_count,
             online_pill,
@@ -892,36 +901,34 @@ fn render_admin_html(
         let status_pill = match fb.status.as_str() {
             "resolved" => r#"<span class="pill on">resolved</span>"#,
             "reviewed" => r#"<span class="pill">reviewed</span>"#,
-            _ => {
-                r#"<span class="pill" style="color:#fbbf24;border-color:rgba(251,191,36,.35)">new</span>"#
-            }
+            _ => r#"<span class="pill pill-warn">new</span>"#,
         };
         let cat_pill = if fb.category == "bug" {
-            r#"<span class="pill" style="color:#fca5a5;border-color:rgba(239,68,68,.35)">bug</span>"#.to_owned()
+            r#"<span class="pill pill-danger">bug</span>"#.to_owned()
         } else {
             format!(r#"<span class="pill">{esc_cat}</span>"#)
         };
         fb_rows.push_str(&format!(
             r#"<tr>
   <td>{cat_pill}<br><span class="kpi-sub">{esc_meta}</span></td>
-  <td><strong>{esc_title}</strong><div class="kpi-sub" style="white-space:pre-wrap;margin-top:4px;max-width:460px">{esc_msg}</div></td>
+  <td><strong>{esc_title}</strong><div class="kpi-sub kpi-pre">{esc_msg}</div></td>
   <td>{esc_who}</td>
   <td>{status_pill}</td>
   <td>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <form method="post" action="/admin/feedback/{esc_id}/status" style="margin:0">
+    <div class="row-actions">
+      <form method="post" action="/admin/feedback/{esc_id}/status" class="inline-form">
         <input type="hidden" name="csrf_token" value="{esc_csrf}">
         <input type="hidden" name="status" value="reviewed">
-        <button type="submit" class="secondary" style="padding:4px 8px;font-size:11px">Review</button>
+        <button type="submit" class="secondary btn-sm">Review</button>
       </form>
-      <form method="post" action="/admin/feedback/{esc_id}/status" style="margin:0">
+      <form method="post" action="/admin/feedback/{esc_id}/status" class="inline-form">
         <input type="hidden" name="csrf_token" value="{esc_csrf}">
         <input type="hidden" name="status" value="resolved">
-        <button type="submit" style="padding:4px 8px;font-size:11px">Resolve</button>
+        <button type="submit" class="btn-sm">Resolve</button>
       </form>
-      <form method="post" action="/admin/feedback/{esc_id}/delete" style="margin:0">
+      <form method="post" action="/admin/feedback/{esc_id}/delete" class="inline-form">
         <input type="hidden" name="csrf_token" value="{esc_csrf}">
-        <button type="submit" class="secondary" style="padding:4px 8px;font-size:11px;color:#fca5a5">Delete</button>
+        <button type="submit" class="secondary btn-sm btn-sm-danger">Delete</button>
       </form>
     </div>
   </td>
@@ -937,7 +944,7 @@ fn render_admin_html(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Admin Dashboard</title>
-<style>{ADMIN_CSS}</style>
+<link rel="stylesheet" href="/assets/admin.css">
 </head>
 <body><div class="wrap">
 <div class="card row">
@@ -957,9 +964,9 @@ fn render_admin_html(
   <h3>Create Beta Invite Code</h3>
   <form method="post" action="/admin/invites" class="form-row">
     <input type="hidden" name="csrf_token" value="{esc_csrf}">
-    <label style="margin:0">Label<input type="text" name="label" placeholder="e.g. reddit-batch-1"></label>
-    <label style="margin:0">Max Uses<input type="number" name="max_uses" value="5" min="1" max="1000"></label>
-    <label style="margin:0">TTL (days)<input type="number" name="ttl_days" value="14" min="1" max="365"></label>
+    <label class="form-inline-label">Label<input type="text" name="label" placeholder="e.g. reddit-batch-1"></label>
+    <label class="form-inline-label">Max Uses<input type="number" name="max_uses" value="5" min="1" max="1000"></label>
+    <label class="form-inline-label">TTL (days)<input type="number" name="ttl_days" value="14" min="1" max="365"></label>
     <button type="submit">Generate Invite</button>
   </form>
 </div>
