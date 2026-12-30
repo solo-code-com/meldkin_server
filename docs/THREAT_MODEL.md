@@ -56,7 +56,7 @@ Only the controls listed below are implemented today.
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
 - **Output & command safety:** `SecretRedactor` applied to outputs; `150 KB` payload cap with redaction performed before truncation; safe git flags (such as `core.fsmonitor=false`).
 - **Local dashboard hardening:** Loopback binding to `127.0.0.1` with `Host` header check, constant-time `x-dashboard-token` validation, and `Origin`/`Sec-Fetch-Site` mutation guard (S8).
-- **Device token at rest:** On Windows the desktop `device_token` is stored encrypted with DPAPI (`device_token_dpapi` in `config.json`); non-Windows keeps the plaintext field with `0600` file permissions; legacy plaintext `config.json` still loads and migrates on next save (S3 partial). DPAPI output buffers are wiped before LocalFree and stale token strings are zeroized (zeroize crate) on clear/update, and invalid UTF-8 plaintext from unprotect is zeroized.
+- **Device token at rest (S3 partial):** On Windows the desktop `device_token` is stored in Windows Credential Manager as a generic credential (`meldkin-device-token-<device_id>`) and `config.json` contains no token; if the credential write fails it falls back to DPAPI (`device_token_dpapi`). Non-Windows keeps the plaintext field with `0600` file permissions. Legacy plaintext `config.json` still loads and migrates on next save. DPAPI output buffers are wiped before LocalFree and stale token strings are zeroized (zeroize crate) on clear/update; clearing the token also deletes the Credential Manager entry.
 
 ### Supply Chain and Transparency
 - **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
@@ -77,7 +77,7 @@ Only the controls listed below are implemented today.
 | ID | Planned Control | Status |
 |----|-----------------|--------|
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify, optional MELDKIN_JWT_ED25519_SEED override) |
-| S3 | OS keychain device token storage | Partially implemented (DPAPI at rest, token rotation on re-pair and memory zeroization; OS keychain storage and periodic rotation pending) |
+| S3 | OS keychain device token storage | Partially implemented (Windows Credential Manager + DPAPI fallback, zeroization, rotation on re-pair; non-Windows OS keychain and periodic rotation pending) |
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff and optional admin TOTP done; WebAuthn pending) |
