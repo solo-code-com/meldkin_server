@@ -45,7 +45,7 @@ Only the controls listed below are implemented today.
 - **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
 - **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows and devices revoked more than 30 days ago (S3 partial).
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
-- **Encrypted backups (S9 partial):** `meldkin-relay backup <db> <out>` takes a consistent `VACUUM INTO` SQLite snapshot and seals it with AES-256-GCM (random 12-byte nonce, `MKBK1` header, 0600 permissions on Unix); `meldkin-relay restore <in> <out_db>` authenticates the tag, checks `PRAGMA integrity_check` and refuses to overwrite an existing destination; the key is supplied via `MELDKIN_BACKUP_KEY` (base64 32 bytes).
+- **Encrypted backups (S9 partial):** `meldkin-relay backup <db> <out>` takes a consistent `VACUUM INTO` SQLite snapshot and seals it with AES-256-GCM (random 12-byte nonce, `MKBK1` header, 0600 permissions on Unix); `meldkin-relay restore <in> <out_db>` authenticates the tag, checks `PRAGMA integrity_check` and refuses to overwrite an existing destination; the key is supplied via `MELDKIN_BACKUP_KEY` (base64 32 bytes). The decrypted plaintext buffer is zeroized after writing and the temporary plaintext snapshot file is overwritten with zeros before removal.
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET` (overridable with env `MELDKIN_JWT_ED25519_SEED`, a base64 32-byte seed; when unset the key is derived from `MELDKIN_JWT_SECRET` for backward compatibility), `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
 - **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
@@ -56,7 +56,7 @@ Only the controls listed below are implemented today.
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
 - **Output & command safety:** `SecretRedactor` applied to outputs; `150 KB` payload cap with redaction performed before truncation; safe git flags (such as `core.fsmonitor=false`).
 - **Local dashboard hardening:** Loopback binding to `127.0.0.1` with `Host` header check, constant-time `x-dashboard-token` validation, and `Origin`/`Sec-Fetch-Site` mutation guard (S8).
-- **Device token at rest:** On Windows the desktop `device_token` is stored encrypted with DPAPI (`device_token_dpapi` in `config.json`); non-Windows keeps the plaintext field with `0600` file permissions; legacy plaintext `config.json` still loads and migrates on next save (S3 partial).
+- **Device token at rest:** On Windows the desktop `device_token` is stored encrypted with DPAPI (`device_token_dpapi` in `config.json`); non-Windows keeps the plaintext field with `0600` file permissions; legacy plaintext `config.json` still loads and migrates on next save (S3 partial). DPAPI output buffers are wiped before LocalFree and stale token strings are zeroized (zeroize crate) on clear/update, and invalid UTF-8 plaintext from unprotect is zeroized.
 
 ### Supply Chain and Transparency
 - **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
@@ -77,7 +77,7 @@ Only the controls listed below are implemented today.
 | ID | Planned Control | Status |
 |----|-----------------|--------|
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify, optional MELDKIN_JWT_ED25519_SEED override) |
-| S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
+| S3 | OS keychain device token storage | Partially implemented (DPAPI at rest, token rotation on re-pair and memory zeroization; OS keychain storage and periodic rotation pending) |
 | S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps, security headers and strict CSP done; CF Access and edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |

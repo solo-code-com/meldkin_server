@@ -9,6 +9,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use rusqlite::Connection;
+use zeroize::Zeroize;
 
 /// Environment variable holding the base64-encoded 32-byte backup encryption key.
 pub const BACKUP_KEY_ENV: &str = "MELDKIN_BACKUP_KEY";
@@ -81,6 +82,7 @@ pub fn encrypt_db_snapshot(
     }
 
     let mut buf = fs::read(&snap)?;
+    let _ = fs::write(&snap, vec![0_u8; buf.len()]);
     let _ = fs::remove_file(&snap);
 
     let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
@@ -131,7 +133,7 @@ pub fn decrypt_db_snapshot(
     let ciphertext_start = nonce_start + NONCE_LEN;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(&data[nonce_start..ciphertext_start]);
-    let mut buf = data[ciphertext_start..].to_vec();
+    let mut payload = data[ciphertext_start..].to_vec();
 
     let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
         .map_err(|_| BackupError::InvalidKey("failed to initialize AES-256-GCM key".to_owned()))?;
@@ -141,12 +143,14 @@ pub fn decrypt_db_snapshot(
         .open_in_place(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::empty(),
-            &mut buf,
+            &mut payload,
         )
         .map_err(|_| BackupError::Authentication)?;
 
     let partial = partial_path(out_db_path);
-    write_file_0600(&partial, plaintext)?;
+    let write_res = write_file_0600(&partial, plaintext);
+    payload.zeroize();
+    write_res?;
 
     if let Err(err) = verify_sqlite_integrity(&partial) {
         let _ = fs::remove_file(&partial);
@@ -294,5 +298,33 @@ mod tests {
 
         fs::write(&existing_out, b"existing").expect("create target");
         assert!(decrypt_db_snapshot(&backup_path, &existing_out, &key).is_err());
+    }
+
+    #[test]
+    fn encrypt_overwrites_and_removes_snapshot_temp_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("relay.db");
+        let backup_path = tmp.path().join("relay.db.enc");
+        let key = [5u8; 32];
+
+        let store = SqliteStore::open(&db).expect("open store");
+        store
+            .append_audit_event("admin", "admin.login", "admin")
+            .expect("append");
+        drop(store);
+
+        encrypt_db_snapshot(&db, &backup_path, &key).expect("encrypt backup");
+
+        assert!(
+            !backup_path.with_extension("snapshot.tmp").exists(),
+            "snapshot temp file must be removed after encryption"
+        );
+        let backup_bytes = fs::read(&backup_path).expect("read backup");
+        assert!(
+            !backup_bytes
+                .windows(b"SQLite format 3".len())
+                .any(|w| w == b"SQLite format 3"),
+            "backup must not contain plaintext SQLite header"
+        );
     }
 }

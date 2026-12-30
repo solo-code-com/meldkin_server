@@ -2070,6 +2070,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
@@ -2109,6 +2110,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
