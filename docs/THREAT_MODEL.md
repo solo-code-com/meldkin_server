@@ -47,6 +47,8 @@ Only the controls listed below are implemented today.
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET`, `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
+- **Persistent login lockout:** `login_attempts` table with exponential backoff after 5 failures (`60s` doubling to `1h` cap) keyed by IP+email for account login and IP for admin login, cleared on success and pruned after 24h (S7 partial).
+- **Security response headers:** HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy and X-Frame-Options added on every relay response (S6 partial).
 
 ### Desktop
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
@@ -63,7 +65,7 @@ Only the controls listed below are implemented today.
 
 - **No end-to-end payload encryption:** TLS terminates at Cloudflare and at the relay, so JSON-RPC frames are visible in plaintext in relay RAM while routed. A relay-blind payload path (S11) is not implemented.
 - **No third-party audit:** No external security audit has been conducted yet.
-- **In-memory rate limiting:** Rate limiting is in-memory per relay instance; persistent lockout/backoff and TOTP/WebAuthn are planned, not implemented.
+- **In-memory rate limiting:** Rate limiting is in-memory per relay instance plus a persistent login lockout table (S7 partial); optional TOTP/WebAuthn is still planned.
 - **Unencrypted backups:** Database backups are not yet encrypted (planned).
 - **No HSM/KMS:** Hardware security modules or managed KMS are not used.
 
@@ -74,8 +76,8 @@ Only the controls listed below are implemented today.
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify) |
 | S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
 | S4 | Signed update manifest | Planned |
-| S6 | Build and edge hardening | Partially implemented (body/WebSocket caps done; HSTS, strict CSP, edge allowlists pending) |
-| S7 | Persistent lockout and optional 2FA | Planned |
+| S6 | Build and edge hardening | Partially implemented (body/WebSocket caps and security headers done; HSTS, strict CSP, edge allowlists pending) |
+| S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
 | S9 | Encrypted backups | Planned |
 | S10 | Monitoring probes | Planned |
 | S11 | Relay-blind payload path | Planned |

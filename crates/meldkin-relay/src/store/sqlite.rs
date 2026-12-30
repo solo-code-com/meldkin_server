@@ -16,6 +16,10 @@ use uuid::Uuid;
 
 type PendingUsageMap = HashMap<(String, String), [i64; 4]>;
 
+const MAX_LOGIN_FAILURES: i64 = 5;
+const LOCKOUT_BASE_SECS: i64 = 60;
+const LOCKOUT_MAX_SECS: i64 = 3600;
+
 /// Errors returned by [`SqliteStore`].
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -341,6 +345,13 @@ impl SqliteStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_pending_pairings_device ON pending_device_pairings(device_id, user_id);
+
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                key TEXT PRIMARY KEY,
+                failures INTEGER NOT NULL,
+                locked_until INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -1727,7 +1738,67 @@ impl SqliteStore {
             "DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at <= ?1",
             params![device_cutoff],
         )?;
+        let login_cutoff = now.saturating_sub(86_400);
+        deleted += conn.execute(
+            "DELETE FROM login_attempts WHERE updated_at <= ?1",
+            params![login_cutoff],
+        )?;
         Ok(deleted as u64)
+    }
+
+    /// Returns the remaining lockout duration in seconds for `key` at `now`, or `0` if not locked.
+    pub fn login_lock_remaining(&self, key: &str, now: i64) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let locked_until: Option<i64> = conn
+            .query_row(
+                "SELECT locked_until FROM login_attempts WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(locked_until.map(|until| (until - now).max(0)).unwrap_or(0))
+    }
+
+    /// Records a failed login attempt for `key` at `now` and returns the remaining lockout seconds.
+    pub fn record_login_failure(&self, key: &str, now: i64) -> Result<i64, StoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT failures, locked_until FROM login_attempts WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (failures, prev_locked_until) = existing.unwrap_or((0, 0));
+        let new_failures = failures + 1;
+        let locked_until = if new_failures >= MAX_LOGIN_FAILURES {
+            let exp = (new_failures - MAX_LOGIN_FAILURES).clamp(0, 10) as u32;
+            let lock = LOCKOUT_BASE_SECS
+                .saturating_mul(1_i64 << exp)
+                .min(LOCKOUT_MAX_SECS);
+            now + lock
+        } else {
+            prev_locked_until
+        };
+        tx.execute(
+            "INSERT INTO login_attempts (key, failures, locked_until, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET
+                 failures = excluded.failures,
+                 locked_until = excluded.locked_until,
+                 updated_at = excluded.updated_at",
+            params![key, new_failures, locked_until, now],
+        )?;
+        tx.commit()?;
+        Ok((locked_until - now).max(0))
+    }
+
+    /// Clears recorded login failures for `key`.
+    pub fn clear_login_failures(&self, key: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM login_attempts WHERE key = ?1", params![key])?;
+        Ok(())
     }
 }
 
@@ -2434,5 +2505,42 @@ mod tests {
         assert_eq!(error_count, 1);
 
         assert_eq!(store.flush_usage().expect("second flush"), 0);
+    }
+
+    #[test]
+    fn login_lockout_after_five_failures_and_clear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("lockout.db")).expect("open");
+        let key = "login:127.0.0.1|user@example.com";
+        let now = 1_000_000;
+
+        for _ in 0..4 {
+            assert_eq!(store.record_login_failure(key, now).expect("fail"), 0);
+        }
+        assert_eq!(store.login_lock_remaining(key, now).expect("rem"), 0);
+
+        let fifth = store.record_login_failure(key, now).expect("5th fail");
+        assert!(fifth > 0);
+        assert!(store.login_lock_remaining(key, now).expect("locked") > 0);
+
+        store.clear_login_failures(key).expect("clear");
+        assert_eq!(store.login_lock_remaining(key, now).expect("cleared"), 0);
+    }
+
+    #[test]
+    fn prune_expired_deletes_old_login_attempts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("prune_login.db")).expect("open");
+
+        store
+            .record_login_failure("login:old", 1_000)
+            .expect("record old");
+        store
+            .record_login_failure("login:recent", 100_000)
+            .expect("record recent");
+
+        // Cutoff at now=100_000 is 100_000 - 86_400 = 13_600, so only login:old is pruned.
+        assert_eq!(store.prune_expired(100_000).expect("prune"), 1);
+        assert_eq!(store.prune_expired(100_000).expect("prune again"), 0);
     }
 }

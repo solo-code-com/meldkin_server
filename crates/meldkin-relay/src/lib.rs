@@ -12,8 +12,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -170,6 +173,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .merge(admin_router)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(http_access_log))
+        .layer(middleware::from_fn(security_headers))
 }
 
 const ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
@@ -191,6 +195,31 @@ fn serve_icon_bytes(bytes: &'static [u8], content_type: &'static str) -> Respons
         CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
     );
+    resp
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(STRICT_TRANSPORT_SECURITY)
+        .or_insert(HeaderValue::from_static(
+            "max-age=31536000; includeSubDomains",
+        ));
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=()",
+        ));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
     resp
 }
 
@@ -296,5 +325,56 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn healthz_includes_security_headers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("relay-headers-test.db");
+        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        let config = Arc::new(RelayConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            public_base_url: "http://127.0.0.1:0".to_owned(),
+            jwt_secret: "test-secret-key".to_owned(),
+            db_path,
+            allowed_redirect_hosts: HashSet::new(),
+            allow_localhost_redirect: true,
+            rate_limit_per_min: 60,
+            max_active_devices_per_user: 1,
+            ws_idle_timeout_secs: 0,
+            beta_signup_enabled: true,
+            admin_token: None,
+        });
+        let app = build_router(config, store, RoutingHub::new());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let headers = resp.headers();
+        assert!(headers
+            .get("strict-transport-security")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("max-age=31536000")));
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(headers.get("permissions-policy").is_some());
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
     }
 }

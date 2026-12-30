@@ -204,6 +204,17 @@ pub async fn post_login(
         return too_many_requests_html(retry_after);
     }
 
+    let key = format!(
+        "login:{}|{}",
+        extract_client_ip(&headers),
+        form.email.trim().to_ascii_lowercase()
+    );
+    let now = now_unix_secs();
+    let remaining = state.store.login_lock_remaining(&key, now).unwrap_or(0);
+    if remaining > 0 {
+        return too_many_requests_html(remaining as u64);
+    }
+
     let store_clone = state.store.clone();
     let email = form.email.clone();
     let password = form.password.clone();
@@ -212,6 +223,7 @@ pub async fn post_login(
 
     match res {
         Ok(Ok(user)) => {
+            let _ = state.store.clear_login_failures(&key);
             let session_gen = state
                 .store
                 .user_session_gen(&user.id)
@@ -221,6 +233,7 @@ pub async fn post_login(
             redirect_with_cookies(&next, &[session_cookie])
         }
         Ok(Err(_)) => {
+            let _ = state.store.record_login_failure(&key, now);
             let html = render_login_html(
                 &form.csrf_token,
                 &next,

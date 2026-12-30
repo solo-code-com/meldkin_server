@@ -139,6 +139,13 @@ pub async fn post_admin_login(
         return rate_limited_no_store(retry_after);
     }
 
+    let key = format!("admin:{ip}");
+    let now = now_unix_secs();
+    let remaining = state.store.login_lock_remaining(&key, now).unwrap_or(0);
+    if remaining > 0 {
+        return rate_limited_no_store(remaining as u64);
+    }
+
     if !verify_csrf_cookie(&state.config, &headers, "admin-anon", &form.csrf_token) {
         let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
         return html_response(
@@ -151,6 +158,7 @@ pub async fn post_admin_login(
     let submitted_hash = Sha256::digest(form.admin_token.trim().as_bytes());
     let expected_hash = Sha256::digest(expected_token.as_bytes());
     if !bool::from(submitted_hash.ct_eq(&expected_hash)) {
+        let _ = state.store.record_login_failure(&key, now);
         let (csrf_token, csrf_cookie) = issue_csrf_cookie(&state.config, "admin-anon");
         return html_response(
             StatusCode::UNAUTHORIZED,
@@ -159,6 +167,7 @@ pub async fn post_admin_login(
         );
     }
 
+    let _ = state.store.clear_login_failures(&key);
     let session_cookie = issue_admin_session_cookie(&state.config);
     redirect_with_cookie("/admin", session_cookie)
 }
