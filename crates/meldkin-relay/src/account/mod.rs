@@ -322,14 +322,23 @@ pub async fn post_change_password(
     .await;
 
     match res {
-        Ok(Ok(())) => render_account_page(
-            &state,
-            &user_id,
-            &next_csrf,
-            None,
-            Some((true, "Password updated successfully.")),
-            &[csrf_cookie],
-        ),
+        Ok(Ok(())) => {
+            let new_gen = state
+                .store
+                .user_session_gen(&user_id)
+                .ok()
+                .flatten()
+                .unwrap_or(1);
+            let session_cookie = issue_session_cookie(&state.config, &user_id, new_gen);
+            render_account_page(
+                &state,
+                &user_id,
+                &next_csrf,
+                None,
+                Some((true, "Password updated successfully.")),
+                &[csrf_cookie, session_cookie],
+            )
+        }
         Ok(Err(_)) => render_account_page(
             &state,
             &user_id,
@@ -2407,7 +2416,7 @@ mod tests {
         let csrf_cookie2 = extract_cookie_pair(acct2.headers(), CSRF_COOKIE_NAME);
         let csrf2 = extract_hidden_csrf(&acct2.text().await.unwrap());
 
-        // Successful password change invalidates the old session cookie.
+        // Successful password change invalidates the old session cookie and issues a fresh one.
         let ok_pw = client
             .post(format!("{base_url}/account/password"))
             .header("cookie", format!("{sess_cookie}; {csrf_cookie2}"))
@@ -2420,6 +2429,9 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(ok_pw.status(), reqwest::StatusCode::OK);
+        let new_sess_cookie = extract_cookie_pair(ok_pw.headers(), SESSION_COOKIE_NAME);
+        assert_ne!(new_sess_cookie, sess_cookie);
         assert!(ok_pw
             .text()
             .await
@@ -2440,5 +2452,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("/account/login")
         );
+
+        let after_pw_new = client
+            .get(format!("{base_url}/account"))
+            .header("cookie", &new_sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_pw_new.status(), reqwest::StatusCode::OK);
     }
 }
