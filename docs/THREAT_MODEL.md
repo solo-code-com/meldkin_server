@@ -43,7 +43,7 @@ Only the controls listed below are implemented today.
 - **OAuth & DCR:** OAuth 2.1 with PKCE (`S256`), Dynamic Client Registration (DCR) with redirect-host allowlist and caps, per-IP DCR rate limit of `20/min`, and authorize CSRF cookie.
 - **Passwords & token storage:** Argon2 password hashing; SHA-256 hashed device tokens, authorization codes, and refresh tokens.
 - **Session & token lifecycle:** Refresh token rotation with token-family revocation on reuse (S2); `users.session_gen` epoch bumped on password change or reset to invalidate portal session cookies (S2); `oauth_gen` invalidation on revoke; `30 min` access token TTL; `30 days` refresh token TTL.
-- **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows.
+- **Abuse & resource limits:** Per-user and per-IP sliding-window rate limits; per-account device cap; hourly prune of expired database rows and devices revoked more than 30 days ago (S3 partial).
 - **Data minimization:** Meta-only HTTP access logs and zero-payload logging; swap disabled on the production host so routed payloads remain in RAM only.
 - **Asymmetric access tokens:** Ed25519 (EdDSA) JWT signing with a key derived from `MELDKIN_JWT_SECRET`, `kid` header, public `GET /.well-known/jwks.json`, and legacy HS256 verification kept for previously issued tokens (S1).
 - **Request limits:** Explicit `512 KB` HTTP body cap on relay routes and `512 KB` frame / `1 MB` message caps on the device WebSocket (S6 partial).
@@ -52,6 +52,7 @@ Only the controls listed below are implemented today.
 - **Filesystem isolation:** `PathGuard` canonicalization, sensitive-file blocklist, and symlink escape rejection; atomic file writes.
 - **Output & command safety:** `SecretRedactor` applied to outputs; `150 KB` payload cap with redaction performed before truncation; safe git flags (such as `core.fsmonitor=false`).
 - **Local dashboard hardening:** Loopback binding to `127.0.0.1` with `Host` header check, constant-time `x-dashboard-token` validation, and `Origin`/`Sec-Fetch-Site` mutation guard (S8).
+- **Device token at rest:** On Windows the desktop `device_token` is stored encrypted with DPAPI (`device_token_dpapi` in `config.json`); non-Windows keeps the plaintext field with `0600` file permissions; legacy plaintext `config.json` still loads and migrates on next save (S3 partial).
 
 ### Supply Chain and Transparency
 - **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
@@ -71,7 +72,7 @@ Only the controls listed below are implemented today.
 | ID | Planned Control | Status |
 |----|-----------------|--------|
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify) |
-| S3 | OS keychain device token storage | Planned |
+| S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
 | S4 | Signed update manifest | Planned |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps done; HSTS, strict CSP, edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Planned |

@@ -1697,8 +1697,8 @@ impl SqliteStore {
     }
 
     /// Deletes expired rows from `oauth_auth_codes`, `pending_device_pairings`, and
-    /// `oauth_refresh_tokens`, as well as unreferenced `oauth_clients` older than 90 days,
-    /// returning the total number of deleted rows.
+    /// `oauth_refresh_tokens`, unreferenced `oauth_clients` older than 90 days,
+    /// and devices revoked more than 30 days ago, returning the total number of deleted rows.
     pub fn prune_expired(&self, now: i64) -> Result<u64, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut deleted = 0usize;
@@ -1721,6 +1721,11 @@ impl SqliteStore {
                AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.client_id)
                AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens t WHERE t.client_id = oauth_clients.client_id)",
             params![cutoff],
+        )?;
+        let device_cutoff = now.saturating_sub(30 * 86_400);
+        deleted += conn.execute(
+            "DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at <= ?1",
+            params![device_cutoff],
         )?;
         Ok(deleted as u64)
     }
@@ -2255,6 +2260,61 @@ mod tests {
 
         assert_eq!(unused_count, 0);
         assert_eq!(referenced_count, 1);
+    }
+
+    #[test]
+    fn prune_expired_deletes_old_revoked_devices_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("prune_devices.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+
+        let user = store
+            .create_user("devices@meldkin.dev", "strongpass123")
+            .expect("user");
+        store
+            .register_device("dev-old", &user.id, "Old Device", "tok-old")
+            .expect("register old device");
+        store
+            .register_device("dev-recent", &user.id, "Recent Device", "tok-recent")
+            .expect("register recent device");
+
+        assert!(store
+            .revoke_device(&user.id, "dev-old")
+            .expect("revoke old"));
+        assert!(store
+            .revoke_device(&user.id, "dev-recent")
+            .expect("revoke recent"));
+
+        let raw_conn = Connection::open(&db_path).expect("raw open");
+        raw_conn
+            .execute(
+                "UPDATE devices SET revoked_at = 1000 WHERE id = 'dev-old'",
+                [],
+            )
+            .expect("backdate old revoked_at");
+
+        assert_eq!(
+            store.prune_expired(now_unix_secs()).expect("prune devices"),
+            1
+        );
+
+        let old_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM devices WHERE id = 'dev-old'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query old device");
+        let recent_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM devices WHERE id = 'dev-recent'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query recent device");
+
+        assert_eq!(old_count, 0);
+        assert_eq!(recent_count, 1);
     }
 
     #[test]
