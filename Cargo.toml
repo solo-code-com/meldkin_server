@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -47,4 +47,3 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = 'symbols'
-panic = 'abort'
