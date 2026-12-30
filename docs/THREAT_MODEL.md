@@ -60,6 +60,7 @@ Only the controls listed below are implemented today.
 - **CI & dependency checks:** Public source; GitHub Actions CI running `fmt`, `clippy -D warnings`, tests, and `cargo audit`; Dependabot weekly updates for Cargo, Docker, and Actions (Cargo major versions ignored); secret scanning and push protection.
 - **Build & release provenance:** Services pin actions by commit SHA with `--locked` builds and `cargo-deny` (S5); GHCR public image built from tagged commits with provenance and SBOM attestations; CycloneDX SBOM attached to each release.
 - **Runtime build verification:** `GET /version` returns the running version and build commit.
+- **Update manifest signing:** The client updater verifies an Ed25519 signature (pinned public key) over `SHA256SUMS.txt` before applying an update; the release workflow signs the manifest with the `UPDATE_SIGNING_KEY` secret (S4 partial; Authenticode installer signing pending).
 
 ## 5. Accepted Limits and Non-Goals
 
@@ -75,7 +76,7 @@ Only the controls listed below are implemented today.
 |----|-----------------|--------|
 | S1 | Asymmetric JWT / JWKS | Implemented (Ed25519 + JWKS, legacy HS256 verify) |
 | S3 | OS keychain device token storage | Partially implemented (DPAPI at rest; rotation and memory zeroization pending) |
-| S4 | Signed update manifest | Planned |
+| S4 | Signed update manifest | Partially implemented (manifest signature done; Authenticode pending) |
 | S6 | Build and edge hardening | Partially implemented (body/WebSocket caps and security headers done; HSTS, strict CSP, edge allowlists pending) |
 | S7 | Persistent lockout and optional 2FA | Partially implemented (persistent backoff done; optional TOTP/WebAuthn pending) |
 | S9 | Encrypted backups | Planned |
