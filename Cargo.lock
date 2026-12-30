@@ -2039,7 +2039,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "meldkin-desktop"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "meldkin-protocol"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "serde",
  "serde_json",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "meldkin-relay"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "argon2",
  "axum",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "meldkin-tauri"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "meldkin-desktop",
  "tauri",
