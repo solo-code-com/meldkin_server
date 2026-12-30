@@ -1,5 +1,6 @@
 //! SQLite persistence (`users`, `devices`, `oauth_clients`, `oauth_auth_codes`, `oauth_refresh_tokens`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
+
+type PendingUsageMap = HashMap<(String, String), [i64; 4]>;
 
 /// Errors returned by [`SqliteStore`].
 #[derive(Debug, Error)]
@@ -205,6 +208,7 @@ pub struct AdminStats {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    pending_usage: Arc<Mutex<PendingUsageMap>>,
 }
 
 impl SqliteStore {
@@ -216,6 +220,7 @@ impl SqliteStore {
         let conn = Connection::open(path)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            pending_usage: Arc::new(Mutex::new(PendingUsageMap::new())),
         };
         store.migrate()?;
         Ok(store)
@@ -1149,27 +1154,70 @@ impl SqliteStore {
         })
     }
 
-    /// Increments today's UTC usage counter for `user_id` (metadata-only, zero payload).
+    /// Increments today's UTC usage counter for `user_id` in memory (metadata-only, zero payload).
     pub fn record_mcp_usage(&self, user_id: &str, outcome: UsageOutcome) -> Result<(), StoreError> {
         let day_utc = day_utc_from_unix(now_unix_secs());
-        let (ok, off, rl, err) = match outcome {
-            UsageOutcome::Ok => (1_i64, 0, 0, 0),
-            UsageOutcome::Offline => (0, 1, 0, 0),
-            UsageOutcome::RateLimited => (0, 0, 1, 0),
-            UsageOutcome::Error => (0, 0, 0, 1),
+        let slot = match outcome {
+            UsageOutcome::Ok => 0,
+            UsageOutcome::Offline => 1,
+            UsageOutcome::RateLimited => 2,
+            UsageOutcome::Error => 3,
         };
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO mcp_usage_daily (day_utc, user_id, ok_count, offline_count, rate_limited_count, error_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(day_utc, user_id) DO UPDATE SET
-               ok_count = ok_count + excluded.ok_count,
-               offline_count = offline_count + excluded.offline_count,
-               rate_limited_count = rate_limited_count + excluded.rate_limited_count,
-               error_count = error_count + excluded.error_count",
-            params![day_utc, user_id, ok, off, rl, err],
-        )?;
+        let mut pending = self.pending_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = pending
+            .entry((day_utc, user_id.to_owned()))
+            .or_insert([0; 4]);
+        entry[slot] += 1;
         Ok(())
+    }
+
+    /// Flushes buffered MCP usage counters into `mcp_usage_daily` in a single transaction.
+    pub fn flush_usage(&self) -> Result<u64, StoreError> {
+        let drained = {
+            let mut pending = self.pending_usage.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut *pending)
+        };
+
+        let count = drained.len() as u64;
+        let res: Result<(), StoreError> = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO mcp_usage_daily (day_utc, user_id, ok_count, offline_count, rate_limited_count, error_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(day_utc, user_id) DO UPDATE SET
+                       ok_count = ok_count + excluded.ok_count,
+                       offline_count = offline_count + excluded.offline_count,
+                       rate_limited_count = rate_limited_count + excluded.rate_limited_count,
+                       error_count = error_count + excluded.error_count",
+                )?;
+                for ((day_utc, user_id), counts) in &drained {
+                    stmt.execute(params![
+                        day_utc, user_id, counts[0], counts[1], counts[2], counts[3]
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        };
+
+        if let Err(err) = res {
+            // Restore drained counters so no usage counts are lost on a transient SQLite failure.
+            let mut pending = self.pending_usage.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, counts) in drained {
+                let entry = pending.entry(key).or_insert([0; 4]);
+                for i in 0..4 {
+                    entry[i] += counts[i];
+                }
+            }
+            return Err(err);
+        }
+
+        Ok(count)
     }
 
     /// Loads aggregate user, device, invite, and 7d/14d frequency metrics for `/admin`.
@@ -1177,6 +1225,7 @@ impl SqliteStore {
         &self,
         online_keys: &[(String, String)],
     ) -> Result<AdminStats, StoreError> {
+        let _ = self.flush_usage();
         let now = now_unix_secs();
         let today = day_utc_from_unix(now);
         let cutoff_7d = day_utc_from_unix(now.saturating_sub(6 * 86_400));
@@ -2269,5 +2318,61 @@ mod tests {
 
         let after_revoke = store.rotate_refresh_token("raw-tok-2", "raw-tok-4", "cli-rt", 3600);
         assert!(matches!(after_revoke, Err(StoreError::InvalidCredential)));
+    }
+
+    #[test]
+    fn usage_counters_coalesce_and_flush() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("usage_flush.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        let user = store
+            .create_user("usage@meldkin.dev", "strongpass123")
+            .expect("create user");
+
+        for _ in 0..3 {
+            store
+                .record_mcp_usage(&user.id, UsageOutcome::Ok)
+                .expect("ok");
+        }
+        for _ in 0..2 {
+            store
+                .record_mcp_usage(&user.id, UsageOutcome::Offline)
+                .expect("offline");
+        }
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::RateLimited)
+            .expect("rate_limited");
+        store
+            .record_mcp_usage(&user.id, UsageOutcome::Error)
+            .expect("error");
+
+        let raw_conn = Connection::open(&db_path).expect("raw open");
+        let pre_flush_rows: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_usage_daily WHERE user_id = ?1",
+                params![user.id],
+                |r| r.get(0),
+            )
+            .expect("query pre-flush");
+        assert_eq!(pre_flush_rows, 0);
+
+        let flushed = store.flush_usage().expect("first flush");
+        assert!(flushed >= 1);
+
+        let (ok_count, offline_count, rate_limited_count, error_count): (i64, i64, i64, i64) =
+            raw_conn
+                .query_row(
+                    "SELECT ok_count, offline_count, rate_limited_count, error_count
+                     FROM mcp_usage_daily WHERE user_id = ?1",
+                    params![user.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .expect("query post-flush");
+        assert_eq!(ok_count, 3);
+        assert_eq!(offline_count, 2);
+        assert_eq!(rate_limited_count, 1);
+        assert_eq!(error_count, 1);
+
+        assert_eq!(store.flush_usage().expect("second flush"), 0);
     }
 }

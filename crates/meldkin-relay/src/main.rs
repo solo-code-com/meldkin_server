@@ -42,6 +42,7 @@ async fn main() {
 
     let hub = RoutingHub::new();
     let prune_store = store.clone();
+    let flush_store = store.clone();
     let app = build_router(Arc::clone(&config), store, hub);
 
     let listener = match TcpListener::bind(&config.bind_addr).await {
@@ -74,6 +75,21 @@ async fn main() {
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let store = flush_store.clone();
+            match tokio::task::spawn_blocking(move || store.flush_usage()).await {
+                Ok(Ok(n)) if n > 0 => tracing::debug!(rows = n, "flushed mcp usage counters"),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "flush_usage failed"),
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "flush_usage task join failed")
+                }
+            }
         }
     });
 
