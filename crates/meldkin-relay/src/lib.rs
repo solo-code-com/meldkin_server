@@ -28,8 +28,8 @@ use crate::account::{
     post_reactivate_device, post_revoke_device, AccountState,
 };
 use crate::admin::{
-    get_admin_dashboard, get_admin_login, post_admin_create_invite, post_admin_delete_feedback,
-    post_admin_feedback_status, post_admin_login, post_admin_logout,
+    get_admin_audit, get_admin_dashboard, get_admin_login, post_admin_create_invite,
+    post_admin_delete_feedback, post_admin_feedback_status, post_admin_login, post_admin_logout,
     post_admin_reset_user_password, post_admin_set_user_plan, AdminState,
 };
 use crate::config::RelayConfig;
@@ -141,6 +141,7 @@ pub fn build_router(config: Arc<RelayConfig>, store: SqliteStore, hub: RoutingHu
         .route("/admin/login", get(get_admin_login).post(post_admin_login))
         .route("/admin/logout", post(post_admin_logout))
         .route("/admin", get(get_admin_dashboard))
+        .route("/admin/audit", get(get_admin_audit))
         .route("/admin/invites", post(post_admin_create_invite))
         .route(
             "/admin/feedback/{id}/status",

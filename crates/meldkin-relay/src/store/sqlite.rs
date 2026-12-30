@@ -191,6 +191,16 @@ pub enum PairConfirmOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct AuditEventRecord {
+    pub id: i64,
+    pub created_at: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub entry_hash: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AdminStats {
     pub total_users: i64,
     pub total_devices: i64,
@@ -1876,6 +1886,33 @@ impl SqliteStore {
         }
         Ok((count, valid))
     }
+
+    /// Returns the most recent `audit_log` entries, newest first.
+    pub fn recent_audit_events(&self, limit: i64) -> Result<Vec<AuditEventRecord>, StoreError> {
+        let limit = limit.clamp(1, 500);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, actor, action, target, entry_hash
+             FROM audit_log
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(AuditEventRecord {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                entry_hash: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 /// Computes lowercase hex SHA-256 digest.
@@ -2655,5 +2692,37 @@ mod tests {
         let store = SqliteStore::open(&tmp.path().join("audit_empty.db")).expect("open");
 
         assert_eq!(store.verify_audit_chain().expect("verify empty"), (0, true));
+    }
+
+    #[test]
+    fn recent_audit_events_returns_newest_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(&tmp.path().join("audit_recent.db")).expect("open");
+
+        let id1 = store
+            .append_audit_event("user-1", "account.login", "")
+            .expect("append 1");
+        let id2 = store
+            .append_audit_event("user-1", "device.revoke", "dev-1")
+            .expect("append 2");
+        let id3 = store
+            .append_audit_event("admin", "admin.user_plan", "user-1")
+            .expect("append 3");
+        assert_eq!((id1, id2, id3), (1, 2, 3));
+
+        let events = store.recent_audit_events(2).expect("recent 2");
+        assert_eq!(events.len(), 2);
+
+        assert_eq!(events[0].id, 3);
+        assert_eq!(events[0].actor, "admin");
+        assert_eq!(events[0].action, "admin.user_plan");
+        assert_eq!(events[0].target, "user-1");
+        assert_eq!(events[0].entry_hash.len(), 64);
+
+        assert_eq!(events[1].id, 2);
+        assert_eq!(events[1].actor, "user-1");
+        assert_eq!(events[1].action, "device.revoke");
+        assert_eq!(events[1].target, "dev-1");
+        assert_eq!(events[1].entry_hash.len(), 64);
     }
 }

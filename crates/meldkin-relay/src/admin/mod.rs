@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 use crate::config::RelayConfig;
 use crate::hub::rate_limit::{extract_client_ip, RateLimiter};
 use crate::hub::state::RoutingHub;
-use crate::store::sqlite::{now_unix_secs, AdminStats, SqliteStore};
+use crate::store::sqlite::{now_unix_secs, AdminStats, AuditEventRecord, SqliteStore};
 
 const ADMIN_COOKIE_NAME: &str = "meldkin_admin_session";
 const ADMIN_CSRF_COOKIE_NAME: &str = "meldkin_admin_csrf";
@@ -209,6 +209,33 @@ pub async fn get_admin_dashboard(State(state): State<AdminState>, headers: Heade
         return redirect_no_store("/admin/login");
     }
     render_admin_page(&state, StatusCode::OK, None, None).await
+}
+
+/// `GET /admin/audit`
+pub async fn get_admin_audit(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if admin_enabled(&state.config).is_none() {
+        return not_found_no_store();
+    }
+    if !verify_admin_session(&state.config, &headers) {
+        return redirect_no_store("/admin/login");
+    }
+    let Ok((count, valid)) = state.store.verify_audit_chain() else {
+        return plain_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to load audit log",
+        );
+    };
+    let Ok(events) = state.store.recent_audit_events(100) else {
+        return plain_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to load audit log",
+        );
+    };
+    html_response(
+        StatusCode::OK,
+        render_admin_audit_html((count, valid), &events),
+        None,
+    )
 }
 
 /// `POST /admin/invites`
@@ -716,6 +743,10 @@ button{padding:9px 14px;border-radius:6px;border:1px solid transparent;backgroun
 button.secondary{background:var(--elev);color:var(--text);border-color:var(--border-s)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;background:var(--bg);border:1px solid var(--border);padding:3px 7px;border-radius:5px;color:var(--emerald)}
 .err{background:var(--red-bg);border:1px solid rgba(239,68,68,.35);color:#fca5a5;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
+.msg-ok{background:var(--emerald-bg);border:1px solid rgba(16,185,129,.35);color:var(--emerald);padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
+.msg-err{background:var(--red-bg);border:1px solid rgba(239,68,68,.35);color:#fca5a5;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
+.nav-link{display:inline-flex;align-items:center;padding:9px 14px;border-radius:6px;border:1px solid var(--border-s);background:var(--elev);color:var(--text);font-weight:600;font-size:13px;text-decoration:none}
+.nav-link:hover{border-color:var(--emerald);color:var(--emerald)}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border);font-size:13px}
 th{color:var(--muted);font-size:12px;font-weight:500}
@@ -949,7 +980,10 @@ fn render_admin_html(
 <body><div class="wrap">
 <div class="card row">
   <div class="brand">{LOGO_SVG}<div><div class="brand-name">Meldkin Admin &amp; Usage Reports</div></div></div>
-  <form method="post" action="/admin/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary">Sign Out</button></form>
+  <div class="row-actions">
+    <a href="/admin/audit" class="nav-link">Audit Log</a>
+    <form method="post" action="/admin/logout"><input type="hidden" name="csrf_token" value="{esc_csrf}"><button type="submit" class="secondary">Sign Out</button></form>
+  </div>
 </div>
 {err_html}
 {created_banner}
@@ -1001,6 +1035,72 @@ fn render_admin_html(
         stats.requests_today,
         stats.requests_7d,
         stats.new_feedback_count,
+    )
+}
+
+fn format_utc(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+fn render_admin_audit_html(chain: (u64, bool), events: &[AuditEventRecord]) -> String {
+    let (count, valid) = chain;
+    let chain_status = if valid {
+        format!(r#"<p class="msg-ok">Chain valid: {count} entries</p>"#)
+    } else {
+        r#"<p class="msg-err">Chain INVALID: tampering detected</p>"#.to_owned()
+    };
+
+    let mut rows = String::new();
+    for ev in events {
+        let short_hash: String = ev.entry_hash.chars().take(12).collect();
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td><td><code>{}...</code></td></tr>",
+            ev.id,
+            html_escape(&format_utc(ev.created_at)),
+            html_escape(&ev.actor),
+            html_escape(&ev.action),
+            html_escape(&ev.target),
+            html_escape(&short_hash),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(r#"<tr><td colspan="6">No audit events recorded yet.</td></tr>"#);
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meldkin Admin Audit</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body><div class="wrap">
+<div class="card row">
+  <div class="brand">{LOGO_SVG}<div><div class="brand-name">Meldkin Admin Audit</div></div></div>
+</div>
+<p><a href="/admin">Back to dashboard</a></p>
+<div class="card">
+  {chain_status}
+  <p class="kpi-sub">Entry hashes are truncated SHA-256 digests chained to the previous entry.</p>
+  <table><thead><tr><th>ID</th><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Entry hash</th></tr></thead><tbody>{rows}</tbody></table>
+</div>
+</div></body></html>"#
     )
 }
 
@@ -1597,5 +1697,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_found_res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_audit_requires_session_and_renders_events() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("admin_audit.db");
+        let store = SqliteStore::open(&db_path).expect("open");
+        store
+            .append_audit_event("admin", "admin.login", "admin")
+            .expect("append 1");
+        store
+            .append_audit_event("user-1", "device.revoke", "dev-1")
+            .expect("append 2");
+
+        let app = build_router(
+            make_config(db_path, Some("admin-tok-audit")),
+            store,
+            RoutingHub::new(),
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/audit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            unauth.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/admin/login")
+        );
+
+        let login_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csrf_cookie = extract_cookie_header(&login_page);
+        let login_html = String::from_utf8(
+            to_bytes(login_page.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let csrf = extract_hidden_csrf(&login_html);
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(COOKIE, &csrf_cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "admin_token=admin-tok-audit&csrf_token={csrf}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session_cookie = extract_cookie_header(&login_res);
+
+        let audit_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/audit")
+                    .header(COOKIE, &session_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_res.status(), StatusCode::OK);
+        let audit_html = String::from_utf8(
+            to_bytes(audit_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(audit_html.contains("/assets/admin.css"));
+        assert!(audit_html.contains("Chain valid"));
+        assert!(audit_html.contains("admin.login"));
+        assert!(audit_html.contains("device.revoke"));
+        assert!(audit_html.contains("dev-1"));
     }
 }
